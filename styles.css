@@ -631,14 +631,13 @@ input {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: rgba(9, 11, 15, 0.74);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(9, 11, 15, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   padding: 4px 9px 4px 5px;
   border-radius: 999px;
   font-size: 0.72rem;
   font-weight: 700;
-  max-width: 65%;
+  max-width: 62%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -666,31 +665,79 @@ input {
 }
 
 .stopwatch-pill {
-  background: rgba(9, 11, 15, 0.76);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  color: var(--text);
-  padding: 4px 9px;
+  background: rgba(9, 11, 15, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  padding: 4px 10px;
   border-radius: 999px;
   font-size: 0.76rem;
   font-weight: 700;
+  line-height: 1.15;
+  flex-shrink: 0;
+  text-shadow: none;
+}
+
+.stopwatch-pill.pre-onset {
+  color: #cbd5e1;
+  border-color: rgba(255, 255, 255, 0.16);
 }
 
 .stopwatch-pill.done-a {
   background: var(--cyan);
+  border-color: var(--cyan);
   color: #090b0f;
 }
 
 .stopwatch-pill.done-b {
   background: var(--amber);
+  border-color: var(--amber);
   color: #090b0f;
+}
+
+.bar-legend-pill {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(9, 11, 15, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--text);
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  z-index: 3;
+}
+
+.bar-legend-pill.actionable {
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.bar-legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.bar-legend-dot.a {
+  background: var(--cyan);
+}
+
+.bar-legend-dot.b {
+  background: var(--amber);
 }
 
 .vel-badge {
   position: absolute;
   bottom: 8px;
   right: 8px;
-  background: rgba(9, 11, 15, 0.72);
+  background: rgba(9, 11, 15, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   padding: 3px 8px;
   border-radius: 999px;
   font-size: 0.7rem;

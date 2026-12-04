@@ -1,6 +1,7 @@
 import {
   LIFT_TYPES,
   ALIGNMENT_MODES,
+  getRepAnchors,
   buildTimeline,
   compareMetrics,
   clampMarkers,
@@ -38,7 +39,7 @@ const state = {
   plateSlot: 'a',
   plateFrameTime: 0,
   plateCenterX: 0.5,
-  plateCenterY: 0.5, // top-left normalized for canvas UI
+  plateCenterY: 0.5,
   plateRadiusFrac: 0.13,
   plateDiameterMM: 450,
   exportedBlob: null,
@@ -50,7 +51,8 @@ let rafId = null;
 let lastRafWall = 0;
 let lastRateA = 0;
 let lastRateB = 0;
-let lastDriftCheck = 0;
+let playbackToken = 0;
+let videosUnlocked = false;
 
 // Hidden decoder videos so background analysis / previewing never disturbs live playback
 const helperVideoA = createHelperVideo();
@@ -94,6 +96,8 @@ const els = {
   hudLabelB: $('hudLabelB'),
   stopwatchA: $('stopwatchA'),
   stopwatchB: $('stopwatchB'),
+  barLegendA: $('barLegendA'),
+  barLegendB: $('barLegendB'),
   velBadgeA: $('velBadgeA'),
   velBadgeB: $('velBadgeB'),
 
@@ -204,7 +208,7 @@ function renderAlignmentPills() {
       state.alignmentMode = mode.id;
       renderAlignmentPills();
       els.manualOffsetRow.classList.toggle('hidden', mode.id !== 'manual');
-      rebuildTimeline(false);
+      rebuildTimeline(true);
     });
     els.alignmentPills.appendChild(btn);
   });
@@ -265,7 +269,6 @@ async function handleFileSelect(event, slot) {
       progFill.style.width = `${Math.round(10 + frac * 85)}%`;
     });
 
-    // Capture crisp thumbnail at concentric onset
     await seekVideoOnce(helper, analysis.markers.concentricOnset);
     const thumbUrl = captureVideoThumbnail(helper);
 
@@ -285,12 +288,19 @@ async function handleFileSelect(event, slot) {
       fps: 30,
       thumbnailUrl: thumbUrl,
       trackingSource: analysis.trackingSource,
+      hasReliableBarTrack: Boolean(analysis.hasReliableBarTrack),
       points: analysis.points,
       detectedReps: analysis.detectedReps,
       selectedRepIndex: analysis.selectedRepIndex,
       markers: analysis.markers,
       plateCalibration: null,
     };
+
+    console.info(`[RepCompare] Analyzed Clip ${up}:`, {
+      trackingSource: clip.trackingSource,
+      hasReliableBarTrack: clip.hasReliableBarTrack,
+      anchors: getRepAnchors(clip),
+    });
 
     setClip(slot, clip);
     await attachClipToPlayer(slot, clip);
@@ -406,15 +416,19 @@ function updateSetupCard(slot) {
   card.classList.toggle(`loaded-${slot}`, Boolean(clip));
 
   if (clip) {
+    const anc = getRepAnchors(clip);
     thumb.src = clip.thumbnailUrl;
     thumb.classList.remove('hidden');
     placeholder.classList.add('hidden');
     title.textContent = clip.label;
-    tag.textContent = clip.plateCalibration ? '450mm Plate' : 'Auto Aligned';
+    tag.textContent = clip.plateCalibration
+      ? '450mm Plate'
+      : clip.hasReliableBarTrack
+        ? 'Auto Bar'
+        : 'Auto Sync';
     tag.classList.remove('hidden');
-    const con = (clip.markers.lockout - clip.markers.concentricOnset).toFixed(2);
     const repInfo = clip.detectedReps.length > 1 ? ` · ${clip.detectedReps.length} reps` : '';
-    meta.textContent = `${clip.duration.toFixed(1)}s · Concentric ${con}s${repInfo}`;
+    meta.textContent = `${clip.duration.toFixed(1)}s · Con ${anc.conDuration.toFixed(2)}s${repInfo}`;
     uploadBtn.textContent = 'Replace';
     uploadBtn.className = 'upload-label subtle';
     clearBtn.classList.remove('hidden');
@@ -487,7 +501,28 @@ function wireWorkspaceEvents() {
     }
   });
 
-  els.videoStage.addEventListener('click', () => togglePlayPause());
+  els.videoStage.addEventListener('click', (e) => {
+    if (e.target.closest('.bar-legend-pill.actionable')) return;
+    togglePlayPause();
+  });
+
+  // Tapping "Tap Plate 450 to track bar" opens Plate Calibration straight on that clip
+  els.barLegendA.addEventListener('click', (e) => {
+    if (!state.clipA?.hasReliableBarTrack) {
+      e.stopPropagation();
+      pausePlayback();
+      state.plateSlot = 'a';
+      openPlateSheet();
+    }
+  });
+  els.barLegendB.addEventListener('click', (e) => {
+    if (!state.clipB?.hasReliableBarTrack) {
+      e.stopPropagation();
+      pausePlayback();
+      state.plateSlot = 'b';
+      openPlateSheet();
+    }
+  });
 
   els.manualOffsetSlider.addEventListener('input', (e) => {
     state.manualOffsetB = parseFloat(e.target.value);
@@ -509,7 +544,6 @@ function wireWorkspaceEvents() {
     openMetricsSheet();
   });
 
-  // Pointer scrubbing on custom timeline
   let scrubbing = false;
   const scrubFromClientX = (clientX) => {
     if (!state.timeline) return;
@@ -537,7 +571,9 @@ function wireWorkspaceEvents() {
     const idx = SPEEDS.indexOf(state.playbackSpeed);
     state.playbackSpeed = SPEEDS[(idx + 1) % SPEEDS.length];
     els.speedBtn.textContent = `${state.playbackSpeed}×`;
-    if (state.isPlaying) syncVideosImmediately(true);
+    if (state.isPlaying) {
+      startPlayback();
+    }
   });
 
   els.loopBtn.addEventListener('click', () => {
@@ -567,7 +603,6 @@ function wireWorkspaceEvents() {
     openExportSheet();
   });
 
-  // Close sheet buttons & backdrop taps
   document.querySelectorAll('[data-close-sheet]').forEach((btn) => {
     btn.addEventListener('click', () => closeSheet(btn.dataset.closeSheet));
   });
@@ -585,7 +620,7 @@ function nudgeManualOffset(delta) {
   rebuildTimeline(false);
 }
 
-function rebuildTimeline(resetToAnchor) {
+function rebuildTimeline(resetPosition) {
   if (!state.clipA || !state.clipB) return;
   const wasPlaying = state.isPlaying;
   if (wasPlaying) pausePlayback();
@@ -598,13 +633,21 @@ function rebuildTimeline(resetToAnchor) {
     state.manualOffsetB
   );
 
-  if (resetToAnchor) {
-    state.masterTime = Math.max(0, state.timeline.syncAnchorMasterTime - 0.35);
+  if (resetPosition) {
+    state.masterTime = 0;
   } else {
     state.masterTime = Math.max(0, Math.min(state.timeline.duration, state.masterTime));
   }
 
-  syncVideosImmediately(false);
+  console.info('[RepCompare] Timeline rebuilt:', {
+    mode: state.alignmentMode,
+    duration: state.timeline.duration.toFixed(3),
+    syncAnchorMasterTime: state.timeline.syncAnchorMasterTime.toFixed(3),
+    anchorsA: state.timeline.anchorsA,
+    anchorsB: state.timeline.anchorsB,
+  });
+
+  seekVideosPaused();
   updateDeltaPill();
   renderCurrentFrameUI();
   if (wasPlaying) startPlayback();
@@ -615,21 +658,72 @@ function togglePlayPause() {
   else startPlayback();
 }
 
+/**
+ * Unlocks muted <video> playback synchronously inside the user gesture for iOS Safari,
+ * awaits frame-accurate seek completion on BOTH clips, then launches both decoders together.
+ */
 function startPlayback() {
   if (!state.timeline) return;
   if (state.masterTime >= state.timeline.duration - 0.02) {
     state.masterTime = 0;
   }
+
+  const token = ++playbackToken;
   state.isPlaying = true;
   els.playPauseBtn.textContent = '❚❚';
-  lastRafWall = performance.now();
-  lastDriftCheck = lastRafWall;
-  syncVideosImmediately(true);
   cancelAnimationFrame(rafId);
+
+  // Unlock iOS Safari autoplay policy synchronously inside the user tap gesture
+  if (!videosUnlocked) {
+    videosUnlocked = true;
+    [els.videoA, els.videoB].forEach((v) => {
+      const p = v.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => { if (token !== playbackToken) v.pause(); }).catch(() => {});
+      }
+    });
+  }
+
+  launchSyncedFromCurrentTime(token);
+}
+
+async function launchSyncedFromCurrentTime(token) {
+  if (!state.timeline || !state.isPlaying || token !== playbackToken) return;
+  els.videoA.pause();
+  els.videoB.pause();
+
+  const sample = state.timeline.sample(state.masterTime);
+  // Wait for BOTH decoders to land on their exact aligned frames before starting the clock!
+  await Promise.all([
+    seekVideoOnce(els.videoA, sample.timeA, 500),
+    seekVideoOnce(els.videoB, sample.timeB, 500),
+  ]);
+
+  if (!state.isPlaying || token !== playbackToken) return;
+
+  const rA = sample.relativeRateA * state.playbackSpeed;
+  const rB = sample.relativeRateB * state.playbackSpeed;
+  lastRateA = rA;
+  lastRateB = rB;
+
+  if (rA > 0.02) {
+    els.videoA.playbackRate = Math.max(0.2, Math.min(4.0, rA));
+    const pA = els.videoA.play();
+    if (pA && typeof pA.catch === 'function') pA.catch(() => {});
+  }
+  if (rB > 0.02) {
+    els.videoB.playbackRate = Math.max(0.2, Math.min(4.0, rB));
+    const pB = els.videoB.play();
+    if (pB && typeof pB.catch === 'function') pB.catch(() => {});
+  }
+
+  lastRafWall = performance.now();
+  renderCurrentFrameUI();
   rafId = requestAnimationFrame(onAnimationTick);
 }
 
 function pausePlayback() {
+  playbackToken++;
   state.isPlaying = false;
   els.playPauseBtn.textContent = '▶';
   cancelAnimationFrame(rafId);
@@ -642,7 +736,7 @@ function pausePlayback() {
 function scrubTo(newMasterTime) {
   if (!state.timeline) return;
   state.masterTime = Math.max(0, Math.min(state.timeline.duration, newMasterTime));
-  syncVideosImmediately(false);
+  seekVideosPaused();
   renderCurrentFrameUI();
 }
 
@@ -652,78 +746,90 @@ function stepMasterFrames(delta) {
   scrubTo(state.masterTime + delta / 30);
 }
 
-function syncVideosImmediately(shouldPlay) {
+function seekVideosPaused() {
   if (!state.timeline) return;
   const sample = state.timeline.sample(state.masterTime);
-  applyVideoSample(els.videoA, sample.timeA, shouldPlay ? sample.relativeRateA * state.playbackSpeed : 0, true);
-  applyVideoSample(els.videoB, sample.timeB, shouldPlay ? sample.relativeRateB * state.playbackSpeed : 0, true);
-  lastRateA = shouldPlay ? sample.relativeRateA * state.playbackSpeed : 0;
-  lastRateB = shouldPlay ? sample.relativeRateB * state.playbackSpeed : 0;
+  els.videoA.pause();
+  els.videoB.pause();
+  els.videoA.currentTime = clampVideoTime(els.videoA, sample.timeA);
+  els.videoB.currentTime = clampVideoTime(els.videoB, sample.timeB);
 }
 
-function applyVideoSample(videoEl, targetTime, desiredRate, forceSeek) {
-  const clamped = Math.max(0, Math.min(Math.max(0, (videoEl.duration || 0) - 0.01), targetTime));
+function clampVideoTime(videoEl, t) {
+  const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : t + 1;
+  return Math.max(0, Math.min(Math.max(0, dur - 0.01), t));
+}
+
+function onAnimationTick(now) {
+  if (!state.isPlaying || !state.timeline) return;
+  const dt = Math.min(0.08, Math.max(0, (now - lastRafWall) / 1000));
+  lastRafWall = now;
+
+  const next = state.masterTime + dt * state.playbackSpeed;
+  if (next >= state.timeline.duration) {
+    if (state.isLooping) {
+      state.masterTime = 0;
+      const token = ++playbackToken;
+      launchSyncedFromCurrentTime(token);
+      return;
+    } else {
+      state.masterTime = state.timeline.duration;
+      pausePlayback();
+      seekVideosPaused();
+      renderCurrentFrameUI();
+      return;
+    }
+  }
+
+  state.masterTime = next;
+  const sample = state.timeline.sample(state.masterTime);
+  const rA = sample.relativeRateA * state.playbackSpeed;
+  const rB = sample.relativeRateB * state.playbackSpeed;
+
+  syncPlayingVideo(els.videoA, sample.timeA, rA, lastRateA);
+  syncPlayingVideo(els.videoB, sample.timeB, rB, lastRateB);
+  lastRateA = rA;
+  lastRateB = rB;
+
+  renderCurrentFrameUI();
+  rafId = requestAnimationFrame(onAnimationTick);
+}
+
+/**
+ * Keeps a playing HTMLVideoElement tightly locked to `targetTime` without triggering
+ * decode-stalling hard seeks on iOS Safari: uses gentle ±6% playbackRate nudging
+ * for small drift (30-180ms) and hard-seeks only on state transitions or >180ms drift.
+ */
+function syncPlayingVideo(videoEl, targetTime, desiredRate, prevRate) {
+  const clamped = clampVideoTime(videoEl, targetTime);
+
   if (desiredRate <= 0.02) {
     if (!videoEl.paused) videoEl.pause();
-    if (forceSeek || Math.abs(videoEl.currentTime - clamped) > 0.02) {
+    if (Math.abs(videoEl.currentTime - clamped) > 0.025) {
       videoEl.currentTime = clamped;
     }
     return;
   }
 
-  const safeRate = Math.max(0.2, Math.min(4.0, desiredRate));
-  if (forceSeek || Math.abs(videoEl.currentTime - clamped) > 0.11) {
+  const baseRate = Math.max(0.2, Math.min(4.0, desiredRate));
+  const rateJumped = prevRate <= 0.02 || Math.abs(desiredRate - prevRate) > 0.08;
+  const err = clamped - videoEl.currentTime; // positive => video is behind target
+
+  if (rateJumped || Math.abs(err) > 0.18) {
     videoEl.currentTime = clamped;
+    videoEl.playbackRate = baseRate;
+  } else if (Math.abs(err) > 0.028) {
+    // Gentle micro-nudge eliminates drift smoothly without interrupting HEVC decoding
+    const factor = 1 + Math.max(-0.07, Math.min(0.07, err * 0.6));
+    videoEl.playbackRate = Math.max(0.2, Math.min(4.0, baseRate * factor));
+  } else if (Math.abs(videoEl.playbackRate - baseRate) > 0.015) {
+    videoEl.playbackRate = baseRate;
   }
-  if (Math.abs(videoEl.playbackRate - safeRate) > 0.03) {
-    videoEl.playbackRate = safeRate;
-  }
+
   if (videoEl.paused) {
     const p = videoEl.play();
     if (p && typeof p.catch === 'function') p.catch(() => {});
   }
-}
-
-function onAnimationTick(now) {
-  if (!state.isPlaying || !state.timeline) return;
-  const dt = Math.min(0.1, Math.max(0, (now - lastRafWall) / 1000));
-  lastRafWall = now;
-
-  let next = state.masterTime + dt * state.playbackSpeed;
-  if (next >= state.timeline.duration) {
-    if (state.isLooping) {
-      state.masterTime = 0;
-      syncVideosImmediately(true);
-    } else {
-      state.masterTime = state.timeline.duration;
-      pausePlayback();
-      syncVideosImmediately(false);
-      renderCurrentFrameUI();
-      return;
-    }
-  } else {
-    state.masterTime = next;
-    const sample = state.timeline.sample(state.masterTime);
-    const rA = sample.relativeRateA * state.playbackSpeed;
-    const rB = sample.relativeRateB * state.playbackSpeed;
-    const allowDriftCheck = now - lastDriftCheck > 320;
-
-    const rateChangedA = Math.abs(rA - lastRateA) > 0.04;
-    const rateChangedB = Math.abs(rB - lastRateB) > 0.04;
-
-    if (rateChangedA || rA <= 0.02 || allowDriftCheck) {
-      applyVideoSample(els.videoA, sample.timeA, rA, rateChangedA);
-      lastRateA = rA;
-    }
-    if (rateChangedB || rB <= 0.02 || allowDriftCheck) {
-      applyVideoSample(els.videoB, sample.timeB, rB, rateChangedB);
-      lastRateB = rB;
-    }
-    if (allowDriftCheck) lastDriftCheck = now;
-  }
-
-  renderCurrentFrameUI();
-  rafId = requestAnimationFrame(onAnimationTick);
 }
 
 function renderCurrentFrameUI() {
@@ -744,32 +850,57 @@ function renderCurrentFrameUI() {
     els.anchorJumpBtn.textContent = `◎ ${formatSigned(rel)}`;
   }
 
-  // Stopwatches & finish badges
-  updateStopwatch(els.stopwatchA, els.paneA, sample.concentricElapsedA, sample.isAFinished, 'a');
-  updateStopwatch(els.stopwatchB, els.paneB, sample.concentricElapsedB, sample.isBFinished, 'b');
+  // Always-visible, high-contrast per-pane timestamp chips
+  updateStopwatch(els.stopwatchA, els.paneA, sample.relToOnsetA, sample.concentricElapsedA, sample.isAFinished, 'a');
+  updateStopwatch(els.stopwatchB, els.paneB, sample.relToOnsetB, sample.concentricElapsedB, sample.isBFinished, 'b');
 
   // Instantaneous velocity badges (when plate calibrated)
   updateVelocityBadge(els.velBadgeA, state.clipA, sample.timeA);
   updateVelocityBadge(els.velBadgeB, state.clipB, sample.timeB);
 
-  // Bar path canvas overlays
+  // Bar Path overlays & legends (never draws fake torso dot; never vanishes on loop restart!)
+  updateBarLegend(els.barLegendA, state.clipA, 'a');
+  updateBarLegend(els.barLegendB, state.clipB, 'b');
   drawPathOverlay(els.pathCanvasA, els.videoA, state.clipA, sample.timeA, '#38BDF8');
   drawPathOverlay(els.pathCanvasB, els.videoB, state.clipB, sample.timeB, '#F59E0B');
 }
 
-function updateStopwatch(el, paneEl, elapsed, isFinished, slot) {
+function updateStopwatch(el, paneEl, relToOnset, concentricElapsed, isFinished, slot) {
   paneEl.classList.toggle(`finished-${slot}`, isFinished);
-  if (elapsed == null) {
+  el.classList.remove('hidden');
+
+  if (isFinished && concentricElapsed != null) {
+    el.textContent = `${concentricElapsed.toFixed(2)}s ✓`;
+    el.className = `stopwatch-pill mono done-${slot}`;
+  } else if (concentricElapsed != null) {
+    el.textContent = `${concentricElapsed.toFixed(2)}s`;
+    el.className = 'stopwatch-pill mono';
+  } else {
+    // Pre-onset (during descent or pre-roll): clearly show countdown to bottom/onset
+    const val = Math.min(-0.01, relToOnset);
+    el.textContent = `${val.toFixed(2)}s`;
+    el.className = 'stopwatch-pill mono pre-onset';
+  }
+}
+
+function updateBarLegend(el, clip, slot) {
+  if (!state.showBarPath || !clip) {
     el.classList.add('hidden');
     return;
   }
   el.classList.remove('hidden');
-  el.textContent = isFinished ? `${elapsed.toFixed(2)}s ✓` : `${elapsed.toFixed(2)}s`;
-  el.classList.toggle(`done-${slot}`, isFinished);
+  if (clip.hasReliableBarTrack) {
+    el.className = 'bar-legend-pill';
+    el.innerHTML = `<span class="bar-legend-dot ${slot}"></span><span>Bar Path</span>`;
+  } else {
+    el.className = 'bar-legend-pill actionable';
+    el.textContent = 'Tap Plate 450 to lock bar';
+  }
 }
 
 function updateVelocityBadge(el, clip, time) {
-  if (!clip.plateCalibration || time < clip.markers.concentricOnset - 0.05 || time > clip.markers.lockout + 0.05) {
+  const anc = getRepAnchors(clip);
+  if (!clip.plateCalibration || time < anc.bottom - 0.05 || time > anc.lockout + 0.05) {
     el.classList.add('hidden');
     return;
   }
@@ -783,6 +914,10 @@ function updateVelocityBadge(el, clip, time) {
   el.classList.remove('hidden');
 }
 
+/**
+ * Draws the barbell dot and path ONLY when a verified barbell lock exists (`clip.hasReliableBarTrack`).
+ * Always renders the barbell dot at `currentTime` (never hidden on loop restart or Phase 0%!).
+ */
 function drawPathOverlay(canvas, videoEl, clip, currentTime, color) {
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -794,7 +929,9 @@ function drawPathOverlay(canvas, videoEl, clip, currentTime, color) {
   }
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!state.showBarPath || !clip.points?.length) return;
+
+  // Strict guard: never draw a misleading dot if reliable barbell tracking isn't locked
+  if (!state.showBarPath || !clip.hasReliableBarTrack || !clip.points?.length) return;
 
   const vidRect = aspectFitRect(
     videoEl.videoWidth || clip.videoWidth,
@@ -802,36 +939,44 @@ function drawPathOverlay(canvas, videoEl, clip, currentTime, color) {
     canvas.width,
     canvas.height
   );
-  const startT = Math.max(0, clip.markers.repStart - 0.15);
+
+  const anc = getRepAnchors(clip);
+  const startT = Math.min(anc.start, currentTime);
   const trail = clip.points.filter((p) => p.time >= startT && p.time <= currentTime);
-  if (trail.length < 2) return;
+  const cur = interpolatePoint(clip.points, currentTime);
 
   ctx.save();
-  ctx.strokeStyle = color;
-  ctx.globalAlpha = 0.85;
-  ctx.lineWidth = 2.6 * dpr;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  trail.forEach((p, idx) => {
-    const x = vidRect.x + p.x * vidRect.w;
-    const y = vidRect.y + (1 - p.y) * vidRect.h;
-    if (idx === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
+  // Draw trail polyline whenever >= 2 points exist
+  if (trail.length >= 2) {
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = 2.6 * dpr;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    trail.forEach((p, idx) => {
+      const x = vidRect.x + p.x * vidRect.w;
+      const y = vidRect.y + (1 - p.y) * vidRect.h;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    if (cur) {
+      ctx.lineTo(vidRect.x + cur.x * vidRect.w, vidRect.y + (1 - cur.y) * vidRect.h);
+    }
+    ctx.stroke();
+  }
 
-  const cur = interpolatePoint(clip.points, currentTime);
+  // ALWAYS draw current barbell dot (even on frame 0 / Phase 0% / loop restart!)
   if (cur) {
     const cx = vidRect.x + cur.x * vidRect.w;
     const cy = vidRect.y + (1 - cur.y) * vidRect.h;
     ctx.globalAlpha = 1;
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(cx, cy, 5 * dpr, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 5.5 * dpr, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.6 * dpr;
+    ctx.lineWidth = 1.8 * dpr;
     ctx.stroke();
   }
   ctx.restore();
@@ -913,7 +1058,6 @@ async function refreshMarkersSheet() {
   $('markerSlotB').className = state.markerSlot === 'b' ? 'active-b' : '';
   $('markerOnsetTitle').textContent = LIFT_TYPES[state.liftType].onsetLabel;
 
-  // Detected reps strip (for multi-rep sets)
   const repsRow = $('detectedRepsRow');
   if (clip.detectedReps.length > 1) {
     repsRow.classList.remove('hidden');
@@ -991,7 +1135,6 @@ function wirePlateSheet() {
     });
   });
 
-  // Drag ring directly over plate on canvas
   const stage = $('platePreviewStage');
   let dragging = false;
   const updateCenterFromPointer = (clientX, clientY) => {
@@ -1040,9 +1183,14 @@ async function seedPlateSheet() {
     state.plateDiameterMM = clip.plateCalibration.plateDiameterMeters * 1000;
   } else {
     state.plateFrameTime = clip.markers.concentricOnset;
-    const pt = interpolatePoint(clip.points, state.plateFrameTime);
-    state.plateCenterX = pt ? pt.x : 0.5;
-    state.plateCenterY = pt ? 1.0 - pt.y : 0.5;
+    if (clip.hasReliableBarTrack) {
+      const pt = interpolatePoint(clip.points, state.plateFrameTime);
+      state.plateCenterX = pt ? pt.x : 0.5;
+      state.plateCenterY = pt ? 1.0 - pt.y : 0.45;
+    } else {
+      state.plateCenterX = 0.5;
+      state.plateCenterY = 0.45;
+    }
     state.plateRadiusFrac = 0.13;
   }
 
@@ -1120,7 +1268,7 @@ async function runPlateTracking() {
   const calibration = {
     frameTime: state.plateFrameTime,
     centerX: state.plateCenterX,
-    centerY: 1.0 - state.plateCenterY, // Vision bottom-left upward-positive
+    centerY: 1.0 - state.plateCenterY,
     normWidth,
     normHeight,
     plateDiameterMeters,
@@ -1137,6 +1285,7 @@ async function runPlateTracking() {
     clip.selectedRepIndex = tracked.selectedRepIndex;
     clip.markers = tracked.markers;
     clip.trackingSource = 'plateTracked';
+    clip.hasReliableBarTrack = true;
     clip.plateCalibration = calibration;
 
     rebuildTimeline(false);
@@ -1182,7 +1331,6 @@ function refreshMetricsSheet() {
     state.useAnchoredRPE ? state.anchorClipARPE : null
   );
 
-  // Headline
   const dt = cmp.concentricDurationDelta;
   if (Math.abs(dt) < 0.03) {
     $('metricsHeadline').textContent = `Nearly identical concentric speed (Δ ${Math.abs(dt).toFixed(2)}s)`;
@@ -1269,12 +1417,12 @@ function drawVelocityChart(canvas, clipA, clipB, bothMetric) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   const sampleSeries = (clip) => {
-    const con = Math.max(0.05, clip.markers.lockout - clip.markers.concentricOnset);
+    const anc = getRepAnchors(clip);
     const scale = bothMetric ? clip.plateCalibration.metersPerNormY : 1.0;
     const pts = [];
     for (let i = 0; i <= 40; i++) {
-      const tOff = (i / 40) * con;
-      const pt = interpolatePoint(clip.points, clip.markers.concentricOnset + tOff);
+      const tOff = (i / 40) * anc.conDuration;
+      const pt = interpolatePoint(clip.points, anc.bottom + tOff);
       pts.push({ t: tOff, v: Math.max(0, (pt?.velocityNormY ?? 0) * scale) });
     }
     return pts;
@@ -1289,7 +1437,6 @@ function drawVelocityChart(canvas, clipA, clipB, bothMetric) {
   const plotW = canvas.width - pad.l - pad.r;
   const plotH = canvas.height - pad.t - pad.b;
 
-  // Gridlines
   ctx.strokeStyle = 'rgba(255,255,255,0.08)';
   ctx.lineWidth = 1 * dpr;
   ctx.font = `600 ${10 * dpr}px "JetBrains Mono", monospace`;
@@ -1307,7 +1454,6 @@ function drawVelocityChart(canvas, clipA, clipB, bothMetric) {
     }
   }
 
-  // X ticks
   ctx.textAlign = 'center';
   for (let i = 0; i <= 3; i++) {
     const tVal = (i / 3) * maxT;
@@ -1361,16 +1507,18 @@ function renderCompositeFrame(ctx, w, h, vidA, vidB, sample) {
   const botH = 74;
   const area = { x: pad, y: topH, w: w - pad * 2, h: h - topH - botH };
 
-  const drawSlot = (vid, clip, time, elapsed, finished, rect, accent) => {
+  const drawSlot = (vid, clip, time, relToOnset, elapsed, finished, rect, accent) => {
     ctx.save();
     ctx.fillStyle = '#050608';
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
     const fit = aspectFitRect(vid.videoWidth || clip.videoWidth, vid.videoHeight || clip.videoHeight, rect.w, rect.h);
     ctx.drawImage(vid, rect.x + fit.x, rect.y + fit.y, fit.w, fit.h);
 
-    if (state.showBarPath && clip.points?.length) {
-      const startT = Math.max(0, clip.markers.repStart - 0.15);
+    if (state.showBarPath && clip.hasReliableBarTrack && clip.points?.length) {
+      const anc = getRepAnchors(clip);
+      const startT = Math.min(anc.start, time);
       const trail = clip.points.filter((p) => p.time >= startT && p.time <= time);
+      const cur = interpolatePoint(clip.points, time);
       if (trail.length >= 2) {
         ctx.strokeStyle = accent;
         ctx.lineWidth = 3;
@@ -1383,32 +1531,44 @@ function renderCompositeFrame(ctx, w, h, vidA, vidB, sample) {
         });
         ctx.stroke();
       }
+      if (cur) {
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(rect.x + fit.x + cur.x * fit.w, rect.y + fit.y + (1 - cur.y) * fit.h, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
     }
 
     // Label pill
-    ctx.fillStyle = 'rgba(9,11,15,0.75)';
+    ctx.fillStyle = 'rgba(9,11,15,0.92)';
     ctx.fillRect(rect.x + 10, rect.y + 10, 180, 28);
     ctx.fillStyle = accent;
     ctx.font = '700 15px "Plus Jakarta Sans", sans-serif';
     ctx.fillText(`${clip.slot.toUpperCase()} · ${clip.label}`, rect.x + 18, rect.y + 29);
 
-    if (elapsed != null) {
-      const txt = finished ? `${elapsed.toFixed(2)}s ✓` : `${elapsed.toFixed(2)}s`;
-      ctx.fillStyle = finished ? accent : 'rgba(9,11,15,0.78)';
-      ctx.fillRect(rect.x + rect.w - 104, rect.y + 10, 94, 28);
-      ctx.fillStyle = finished ? '#090B0F' : '#FFFFFF';
-      ctx.font = '700 15px "JetBrains Mono", monospace';
-      ctx.fillText(txt, rect.x + rect.w - 94, rect.y + 29);
-    }
+    // Always-visible timestamp chip
+    const txt = finished && elapsed != null
+      ? `${elapsed.toFixed(2)}s ✓`
+      : elapsed != null
+        ? `${elapsed.toFixed(2)}s`
+        : `${Math.min(-0.01, relToOnset).toFixed(2)}s`;
+    ctx.fillStyle = finished ? accent : 'rgba(9,11,15,0.92)';
+    ctx.fillRect(rect.x + rect.w - 104, rect.y + 10, 94, 28);
+    ctx.fillStyle = finished ? '#090B0F' : '#FFFFFF';
+    ctx.font = '700 15px "JetBrains Mono", monospace';
+    ctx.fillText(txt, rect.x + rect.w - 94, rect.y + 29);
     ctx.restore();
   };
 
   if (state.layout === 'sideBySide') {
     const slotW = (area.w - 10) / 2;
-    drawSlot(vidA, state.clipA, sample.timeA, sample.concentricElapsedA, sample.isAFinished, { x: area.x, y: area.y, w: slotW, h: area.h }, '#38BDF8');
-    drawSlot(vidB, state.clipB, sample.timeB, sample.concentricElapsedB, sample.isBFinished, { x: area.x + slotW + 10, y: area.y, w: slotW, h: area.h }, '#F59E0B');
+    drawSlot(vidA, state.clipA, sample.timeA, sample.relToOnsetA, sample.concentricElapsedA, sample.isAFinished, { x: area.x, y: area.y, w: slotW, h: area.h }, '#38BDF8');
+    drawSlot(vidB, state.clipB, sample.timeB, sample.relToOnsetB, sample.concentricElapsedB, sample.isBFinished, { x: area.x + slotW + 10, y: area.y, w: slotW, h: area.h }, '#F59E0B');
   } else if (state.layout === 'overlay') {
-    drawSlot(vidA, state.clipA, sample.timeA, sample.concentricElapsedA, sample.isAFinished, area, '#38BDF8');
+    drawSlot(vidA, state.clipA, sample.timeA, sample.relToOnsetA, sample.concentricElapsedA, sample.isAFinished, area, '#38BDF8');
     ctx.save();
     ctx.globalAlpha = state.ghostOpacity;
     const fitB = aspectFitRect(vidB.videoWidth || state.clipB.videoWidth, vidB.videoHeight || state.clipB.videoHeight, area.w, area.h);
@@ -1416,17 +1576,16 @@ function renderCompositeFrame(ctx, w, h, vidA, vidB, sample) {
     ctx.restore();
   } else {
     const slotH = (area.h - 10) / 2;
-    drawSlot(vidA, state.clipA, sample.timeA, sample.concentricElapsedA, sample.isAFinished, { x: area.x, y: area.y, w: area.w, h: slotH }, '#38BDF8');
-    drawSlot(vidB, state.clipB, sample.timeB, sample.concentricElapsedB, sample.isBFinished, { x: area.x, y: area.y + slotH + 10, w: area.w, h: slotH }, '#F59E0B');
+    drawSlot(vidA, state.clipA, sample.timeA, sample.relToOnsetA, sample.concentricElapsedA, sample.isAFinished, { x: area.x, y: area.y, w: area.w, h: slotH }, '#38BDF8');
+    drawSlot(vidB, state.clipB, sample.timeB, sample.relToOnsetB, sample.concentricElapsedB, sample.isBFinished, { x: area.x, y: area.y + slotH + 10, w: area.w, h: slotH }, '#F59E0B');
   }
 
-  // Header & footer
   ctx.fillStyle = '#939CAD';
   ctx.font = '700 14px "Plus Jakarta Sans", sans-serif';
   const modeInfo = ALIGNMENT_MODES.find((m) => m.id === state.alignmentMode);
   ctx.fillText(`REPCOMPARE · ${LIFT_TYPES[state.liftType].label.toUpperCase()} · ${(modeInfo?.shortTitle || '').toUpperCase()}`, pad, 34);
 
-  const rel = state.masterTime - state.timeline.syncAnchorMasterTime;
+  const rel = sample.masterTime - state.timeline.syncAnchorMasterTime;
   const clock = sample.phaseProgress != null ? `Phase ${Math.round(sample.phaseProgress * 100)}%` : formatSigned(rel);
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '700 20px "JetBrains Mono", monospace';
@@ -1514,7 +1673,7 @@ async function shareOrDownloadExported() {
       await navigator.share({ files: [file], title: 'RepCompare' });
       return;
     } catch {
-      // User canceled or fallback to download
+      // Fallback download
     }
   }
   const url = URL.createObjectURL(state.exportedBlob);
@@ -1599,7 +1758,7 @@ function drawVideoIntoCanvas(canvas, videoEl, accent, badgeText) {
   }
 
   if (badgeText) {
-    ctx.fillStyle = 'rgba(9,11,15,0.78)';
+    ctx.fillStyle = 'rgba(9,11,15,0.92)';
     ctx.fillRect(10 * dpr, 10 * dpr, 92 * dpr, 24 * dpr);
     ctx.fillStyle = accent;
     ctx.font = `700 ${12 * dpr}px "JetBrains Mono", monospace`;
