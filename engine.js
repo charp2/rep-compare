@@ -356,15 +356,48 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
 
     const bottomY = ys[bIdx];
 
-    // 1. Find post-bottom top peak (lockout height)
-    let bestTopIdx = bIdx;
-    for (let j = bIdx; j <= nextBound; j++) {
-      if (ys[j] > ys[bestTopIdx]) bestTopIdx = j;
+    // 1. Pre-descent top peak (gives reference lockout height before descent!)
+    let prePeakIdx = prevBound;
+    for (let j = prevBound; j <= bIdx; j++) {
+      if (ys[j] > ys[prePeakIdx]) prePeakIdx = j;
     }
-    const postPeakY = Math.max(ys[bestTopIdx], bottomY + item.prominence);
+    const prePeakY = ys[prePeakIdx];
+    const eccSpan = Math.max(0.01, prePeakY - bottomY);
+
+    // 2. Find the true post-bottom lockout peak: scan forward from bIdx for the FIRST
+    // sustained top peak that recovers >= 82% of descent depth (ignoring later re-rack moves!).
+    let postPeakIdx = bIdx;
+    for (let j = bIdx; j <= nextBound; j++) {
+      if (ys[j] > ys[postPeakIdx]) postPeakIdx = j;
+    }
+    const fullPostSpan = Math.max(0.01, ys[postPeakIdx] - bottomY);
+    const targetTopY = bottomY + Math.min(eccSpan * 0.85, fullPostSpan * 0.85);
+
+    // Find first local peak after bIdx that crosses targetTopY and where upward velocity stops
+    let bestTopIdx = postPeakIdx;
+    let reachedHigh = false;
+    let localPeakIdx = bIdx;
+    for (let j = bIdx + 1; j <= nextBound; j++) {
+      if (ys[j] >= ys[localPeakIdx]) {
+        localPeakIdx = j;
+      }
+      if (ys[j] >= targetTopY) {
+        reachedHigh = true;
+      }
+      if (reachedHigh && vys[j] <= 0 && j > bIdx + 3) {
+        // Confirm we've truly crested (not a tiny 1-frame wiggle)
+        const nextCheck = Math.min(nextBound, j + 2);
+        if (ys[nextCheck] <= ys[localPeakIdx] + fullPostSpan * 0.03) {
+          bestTopIdx = localPeakIdx;
+          break;
+        }
+      }
+    }
+
+    const postPeakY = Math.max(ys[bestTopIdx], bottomY + item.prominence * 0.8);
     const conSpan = Math.max(0.01, postPeakY - bottomY);
 
-    // 2. Peak upward velocity between bIdx and bestTopIdx
+    // 3. Peak upward velocity strictly between bottom and lockout peak
     let peakUpIdx = bIdx;
     let peakUpVel = 0;
     for (let j = bIdx; j <= bestTopIdx; j++) {
@@ -374,12 +407,9 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       }
     }
 
-    // 3. Concentric onset (bottom reversal after any pause, strictly near bottom!)
-    // Walking forward from bIdx through any flat pause until bar rises out of bottom band
-    // prevents ever getting fooled by a mid-press sticking point!
-    const onsetVelThresh = Math.max(peakUpVel * 0.08, 0.012);
-    let onsetIdx = bIdx;
-    // Advance past flat bottom pause while height stays within 4% of bottomY
+    // 4. Concentric onset: walk forward from bIdx past any flat bottom pause
+    // while staying strictly in the bottom band (prevents sticking-point false triggers!)
+    const onsetVelThresh = Math.max(peakUpVel * 0.08, 0.008);
     let pauseEndIdx = bIdx;
     for (let j = bIdx; j <= peakUpIdx; j++) {
       if (ys[j] - bottomY <= conSpan * 0.035 && vys[j] <= onsetVelThresh) {
@@ -388,7 +418,7 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
         break;
       }
     }
-    onsetIdx = pauseEndIdx;
+    const onsetIdx = pauseEndIdx;
 
     let concentricOnset = times[onsetIdx];
     if (onsetIdx + 1 < n && vys[onsetIdx] <= 0 && vys[onsetIdx + 1] > 0) {
@@ -397,8 +427,8 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       concentricOnset = interpolatedCrossingTime(times, vys, onsetIdx, onsetIdx + 1, onsetVelThresh * 0.5);
     }
 
-    // 4. Lockout: first moment after peakUpIdx reaching >= 95% of concentric height where upward speed settles
-    const lockVelThresh = Math.max(peakUpVel * 0.07, 0.012);
+    // 5. Lockout: first moment after peakUpIdx reaching >= 95% of lockout height where upward speed settles
+    const lockVelThresh = Math.max(peakUpVel * 0.08, 0.008);
     let lockoutIdx = bestTopIdx;
     for (let j = peakUpIdx; j <= bestTopIdx; j++) {
       const nearTop = postPeakY - ys[j] <= conSpan * 0.05;
@@ -413,15 +443,7 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
     }
     lockout = Math.max(lockout, concentricOnset + 0.12);
 
-    // 5. Rep Start (TOP / lockout right before eccentric descent — NEVER at the bottom!)
-    let prePeakIdx = prevBound;
-    for (let j = prevBound; j <= bIdx; j++) {
-      if (ys[j] > ys[prePeakIdx]) prePeakIdx = j;
-    }
-    const prePeakY = ys[prePeakIdx];
-    const eccSpan = Math.max(0.01, prePeakY - bottomY);
-
-    // Peak downward speed strictly between prePeakIdx and bIdx
+    // 6. Rep Start (TOP / lockout right before eccentric descent — NEVER at the bottom!)
     let peakDownIdx = prePeakIdx;
     let peakDownSpeed = 0;
     for (let j = prePeakIdx; j <= bIdx; j++) {
@@ -431,13 +453,12 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       }
     }
 
-    // Walk backward from peakDownIdx to the LAST top-plateau point before sustained descent
-    const startVelThresh = Math.max(peakDownSpeed * 0.08, 0.012);
+    const startVelThresh = Math.max(peakDownSpeed * 0.08, 0.008);
     let startIdx = prePeakIdx;
     if (peakDownIdx > prePeakIdx) {
       let j = peakDownIdx;
       while (j >= prePeakIdx) {
-        const nearTop = prePeakY - ys[j] <= eccSpan * 0.07;
+        const nearTop = prePeakY - ys[j] <= eccSpan * 0.06;
         if (nearTop && (-vys[j] <= startVelThresh || vys[j] >= 0)) {
           startIdx = j;
           break;
@@ -446,7 +467,6 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       }
     }
 
-    // Guarantee repStart is at the top plateau (never collapsed onto the bottom)
     if (ys[startIdx] < bottomY + eccSpan * 0.70) {
       startIdx = prePeakIdx;
     }
@@ -940,12 +960,18 @@ export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
     }
     frames.push(gray);
     times.push(t);
-    if (onProgress) onProgress(((i + 1) / frameCount) * 0.65);
+    if (onProgress) onProgress(((i + 1) / frameCount) * 0.62);
   }
 
-  // Stage 1: Try multi-candidate rigid barbell/plate tracking
-  const rigidResult = findBestRigidBarbellTrack(frames, times, w, h, sampleFPS);
-  if (onProgress) onProgress(0.85);
+  // Stage 1: Compute horizontal-edge moving-pixel vertical optical flow (ignores vertical rack posts & static torso!)
+  const flowRaw = extractVerticalOpticalFlowTrack(frames, times, w, h);
+  const flowPoints = enrichTrackPoints(flowRaw, sampleFPS);
+  if (onProgress) onProgress(0.74);
+
+  // Stage 2: Search for a genuine 2D-corner rigid barbell/plate patch whose vertical trajectory
+  // stays tightly locked (r >= 0.90, low residual) to global barbell optical flow across the ENTIRE clip!
+  const rigidResult = findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints);
+  if (onProgress) onProgress(0.92);
 
   let chosenPoints;
   let hasReliableBarTrack = false;
@@ -956,14 +982,17 @@ export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
     hasReliableBarTrack = true;
     trackingSource = 'autoBar';
   } else {
-    // Stage 2: Moving-pixel vertical shift correlation (immune to static torso/bench/rack!)
-    const flowRaw = extractVerticalOpticalFlowTrack(frames, times, w, h);
-    chosenPoints = enrichTrackPoints(flowRaw, sampleFPS);
+    chosenPoints = flowPoints;
     hasReliableBarTrack = false;
     trackingSource = 'autoFlow';
   }
 
-  const reps = detectReps(chosenPoints, liftTypeId, duration);
+  // Always detect rep timestamps from the clean, drift-free horizontal-edge optical flow
+  // (or verified high-correlation bar track when correlation >= 0.96)
+  const repSignal = (rigidResult && rigidResult.isReliableBarLock && rigidResult.flowCorr >= 0.96)
+    ? rigidResult.points
+    : flowPoints;
+  const reps = detectReps(repSignal, liftTypeId, duration);
   const idx = primaryRepIndex(reps);
   if (onProgress) onProgress(1.0);
 
@@ -977,121 +1006,191 @@ export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
   };
 }
 
+function median3Filter(values) {
+  const n = values.length;
+  if (n < 3) return values.slice();
+  const out = values.slice();
+  for (let i = 1; i < n - 1; i++) {
+    const a = values[i - 1], b = values[i], c = values[i + 1];
+    out[i] = a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+  }
+  return out;
+}
+
+function pearsonAndResidual(xs, ys) {
+  const n = Math.min(xs.length, ys.length);
+  if (n < 6) return { r: 0, maxResidualRatio: 1 };
+  let mx = 0, my = 0;
+  for (let i = 0; i < n; i++) { mx += xs[i]; my += ys[i]; }
+  mx /= n; my /= n;
+  let num = 0, dx2 = 0, dy2 = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - mx;
+    const dy = ys[i] - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  const den = Math.sqrt(dx2 * dy2);
+  if (den <= 1e-8 || dy2 <= 1e-8) return { r: 0, maxResidualRatio: 1 };
+  const r = num / den;
+  // Best linear fit xs ≈ slope * ys + intercept -> check worst-frame drift!
+  const slope = num / dy2;
+  const intercept = mx - slope * my;
+  const spanX = Math.max(1e-4, Math.max(...xs) - Math.min(...xs));
+  let maxErr = 0;
+  for (let i = 0; i < n; i++) {
+    const err = Math.abs(xs[i] - (slope * ys[i] + intercept));
+    if (err > maxErr) maxErr = err;
+  }
+  return { r, maxResidualRatio: maxErr / spanX };
+}
+
 /**
- * Searches high-motion, high-contrast rigid patches across the frame and tracks them
- * via ZNCC to see if a genuine barbell/plate lock can be established automatically.
+ * Shi-Tomasi minimum eigenvalue of the 2x2 gradient structure tensor inside a small window.
+ * Rejects 1D edges (like vertical rack posts where gy ≈ 0 -> lambdaMin ≈ 0) while strongly
+ * favoring 2D plate rims, sleeve collars, and barbell ends.
  */
-function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS) {
+function shiTomasiCornerScore(gray, w, h, cx, cy, r) {
+  let sxx = 0, syy = 0, sxy = 0;
+  const x0 = Math.max(1, cx - r), x1 = Math.min(w - 2, cx + r);
+  const y0 = Math.max(1, cy - r), y1 = Math.min(h - 2, cy + r);
+  for (let y = y0; y <= y1; y++) {
+    const row = y * w;
+    for (let x = x0; x <= x1; x++) {
+      const gx = (gray[row + x + 1] - gray[row + x - 1]) * 0.5;
+      const gy = (gray[row + w + x] - gray[row - w + x]) * 0.5;
+      sxx += gx * gx;
+      syy += gy * gy;
+      sxy += gx * gy;
+    }
+  }
+  const trace = sxx + syy;
+  const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
+  return 0.5 * (trace - disc);
+}
+
+/**
+ * Searches 2D-corner high-motion rigid patches seeded at peak-motion frames and tracks them
+ * with tight anti-teleport ZNCC, verifying physical lockstep against global barbell optical flow.
+ */
+function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
   const n = frames.length;
   if (n < 10) return null;
 
-  // Frame-to-frame motion energy map (ignores static background and static torso!)
-  const motionMap = new Float32Array(w * h);
-  for (let f = 1; f < n; f++) {
-    const prev = frames[f - 1];
-    const cur = frames[f];
-    for (let k = 0; k < motionMap.length; k++) {
-      const d = Math.abs(cur[k] - prev[k]);
-      if (d > 10) motionMap[k] += d;
+  const flowY = flowPoints.map((p) => p.smoothY);
+  const flowV = flowPoints.map((p) => Math.abs(p.velocityNormY));
+
+  // Pick 2 active peak-motion seed frames (mid-descent and mid-press, never dead pauses!)
+  let seedFrame1 = Math.floor(n * 0.30);
+  let bestV1 = -1;
+  for (let i = Math.floor(n * 0.12); i < Math.floor(n * 0.52); i++) {
+    if (flowV[i] > bestV1) { bestV1 = flowV[i]; seedFrame1 = i; }
+  }
+  let seedFrame2 = Math.floor(n * 0.70);
+  let bestV2 = -1;
+  for (let i = Math.floor(n * 0.52); i < Math.floor(n * 0.88); i++) {
+    if (flowV[i] > bestV2) { bestV2 = flowV[i]; seedFrame2 = i; }
+  }
+  const seedFrameIndices = seedFrame1 === seedFrame2 ? [seedFrame1] : [seedFrame1, seedFrame2];
+
+  const r = 7; // 15x15 rigid patch (better plate/collar uniqueness!)
+  const margin = r + 5;
+  const searchR = Math.max(5, Math.round(h * 0.04)); // tight anti-teleport radius (~6 px on 160 px frame)
+  const candidates = [];
+
+  for (const sIdx of seedFrameIndices) {
+    const prev = frames[Math.max(0, sIdx - 1)];
+    const cur = frames[sIdx];
+    const next = frames[Math.min(n - 1, sIdx + 1)];
+
+    const scored = [];
+    for (let y = margin; y < h - margin; y += 5) {
+      for (let x = margin; x < w - margin; x += 5) {
+        const k = y * w + x;
+        const localDiff = Math.abs(cur[k] - prev[k]) + Math.abs(next[k] - cur[k]);
+        if (localDiff < 16) continue;
+        const corner = shiTomasiCornerScore(cur, w, h, x, y, 4);
+        if (corner < 1200) continue;
+        scored.push({ x, y, sIdx, score: localDiff * Math.sqrt(corner) });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    let added = 0;
+    for (const c of scored) {
+      if (added >= 8) break;
+      if (!candidates.some((p) => p.sIdx === sIdx && Math.hypot(p.x - c.x, p.y - c.y) < 12)) {
+        candidates.push(c);
+        added++;
+      }
     }
   }
 
-  const r = 6; // 13x13 rigid patch
-  const margin = r + 4;
-  const seedFrameIdx = Math.floor(n * 0.5);
-  const seedGray = frames[seedFrameIdx];
+  if (candidates.length === 0) return null;
 
-  // Score candidate seeds on motion * local edge contrast
-  const scored = [];
-  for (let y = margin; y < h - margin; y += 5) {
-    for (let x = margin; x < w - margin; x += 5) {
-      const k = y * w + x;
-      const mVal = motionMap[k];
-      if (mVal < n * 2.0) continue;
-      // Local contrast around (x, y)
-      const gx = Math.abs(seedGray[k + 2] - seedGray[k - 2]);
-      const gy = Math.abs(seedGray[k + 2 * w] - seedGray[k - 2 * w]);
-      const edge = gx + gy;
-      if (edge < 18) continue;
-      scored.push({ x, y, score: mVal * edge });
-    }
-  }
-  if (scored.length === 0) return null;
-
-  scored.sort((a, b) => b.score - a.score);
-  const seeds = [];
-  for (const cand of scored) {
-    if (seeds.length >= 10) break;
-    if (!seeds.some((s) => Math.hypot(s.x - cand.x, s.y - cand.y) < 13)) {
-      seeds.push(cand);
-    }
-  }
-
-  const searchR = Math.max(9, Math.round(Math.max(w, h) * 0.11));
   let best = null;
 
-  for (const seed of seeds) {
-    const tpl = extractTemplate(seedGray, w, h, seed.x, seed.y, r);
-    if (tpl.norm < 40) continue;
+  for (const seed of candidates) {
+    const sIdx = seed.sIdx;
+    const tpl = extractTemplate(frames[sIdx], w, h, seed.x, seed.y, r);
+    if (tpl.norm < 50) continue;
 
-    const raw = new Array(n);
-    raw[seedFrameIdx] = {
-      time: times[seedFrameIdx],
-      x: seed.x / (w - 1),
-      y: 1 - seed.y / (h - 1),
-      smoothY: 1 - seed.y / (h - 1),
+    const xsRaw = new Array(n);
+    const ysRaw = new Array(n);
+    const confs = new Array(n);
+    xsRaw[sIdx] = seed.x / (w - 1);
+    ysRaw[sIdx] = 1 - seed.y / (h - 1);
+    confs[sIdx] = 1.0;
+
+    let maxStepY = 0;
+    let cx = seed.x, cy = seed.y;
+    for (let i = sIdx + 1; i < n; i++) {
+      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.018);
+      const stepY = Math.abs(match.y - cy) / Math.max(1, h - 1);
+      if (match.score > 0.58) {
+        if (stepY > maxStepY) maxStepY = stepY;
+        cx = match.x;
+        cy = match.y;
+      }
+      xsRaw[i] = cx / (w - 1);
+      ysRaw[i] = 1 - cy / (h - 1);
+      confs[i] = Math.max(0, match.score);
+    }
+
+    cx = seed.x; cy = seed.y;
+    for (let i = sIdx - 1; i >= 0; i--) {
+      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.018);
+      const stepY = Math.abs(match.y - cy) / Math.max(1, h - 1);
+      if (match.score > 0.58) {
+        if (stepY > maxStepY) maxStepY = stepY;
+        cx = match.x;
+        cy = match.y;
+      }
+      xsRaw[i] = cx / (w - 1);
+      ysRaw[i] = 1 - cy / (h - 1);
+      confs[i] = Math.max(0, match.score);
+    }
+
+    const xsClean = median3Filter(xsRaw);
+    const ysClean = median3Filter(ysRaw);
+    const raw = times.map((t, i) => ({
+      time: t,
+      x: xsClean[i],
+      y: ysClean[i],
+      smoothY: ysClean[i],
       velocityNormY: 0,
-      confidence: 1.0,
-    };
-
-    let sumScore = 1.0;
-    let cx = seed.x;
-    let cy = seed.y;
-    for (let i = seedFrameIdx + 1; i < n; i++) {
-      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR);
-      if (match.score > 0.45) {
-        cx = match.x;
-        cy = match.y;
-      }
-      sumScore += Math.max(0, match.score);
-      raw[i] = {
-        time: times[i],
-        x: cx / (w - 1),
-        y: 1 - cy / (h - 1),
-        smoothY: 1 - cy / (h - 1),
-        velocityNormY: 0,
-        confidence: Math.max(0, match.score),
-      };
-    }
-
-    cx = seed.x;
-    cy = seed.y;
-    for (let i = seedFrameIdx - 1; i >= 0; i--) {
-      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR);
-      if (match.score > 0.45) {
-        cx = match.x;
-        cy = match.y;
-      }
-      sumScore += Math.max(0, match.score);
-      raw[i] = {
-        time: times[i],
-        x: cx / (w - 1),
-        y: 1 - cy / (h - 1),
-        smoothY: 1 - cy / (h - 1),
-        velocityNormY: 0,
-        confidence: Math.max(0, match.score),
-      };
-    }
+      confidence: confs[i],
+    }));
 
     const enriched = enrichTrackPoints(raw, sampleFPS);
-    const meanZNCC = sumScore / n;
+    const meanZNCC = confs.reduce((a, b) => a + b, 0) / n;
     const ys = enriched.map((p) => p.smoothY);
     const xs = enriched.map((p) => p.x);
     const vertROM = Math.max(...ys) - Math.min(...ys);
     const horizROM = Math.max(...xs) - Math.min(...xs);
-    const vertRatio = vertROM / Math.max(0.025, horizROM);
+    const vertRatio = vertROM / Math.max(0.018, horizROM);
+    const { r: flowCorr, maxResidualRatio } = pearsonAndResidual(ys, flowY);
 
-    // Measure high-frequency jitter against smoothY
     let jitterSq = 0;
     for (let i = 0; i < enriched.length; i++) {
       const d = enriched[i].y - enriched[i].smoothY;
@@ -1099,20 +1198,29 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS) {
     }
     const jitterRMS = Math.sqrt(jitterSq / enriched.length);
 
-    // Strict barbell physics gate: must be rigid (high ZNCC), travel vertically with real ROM, and be smooth!
+    // Strict barbell lock gate:
+    // - Requires tight correlation with global horizontal-edge bar flow (r >= 0.90)
+    // - Rejects any patch that drifts/jumps off the bar at start or end (maxResidualRatio <= 0.24)
     const isReliableBarLock =
-      meanZNCC >= 0.74 &&
-      vertROM >= 0.14 &&
-      vertRatio >= 1.55 &&
-      jitterRMS <= 0.022;
+      meanZNCC >= 0.76 &&
+      vertROM >= 0.055 &&
+      vertROM <= 0.55 &&
+      vertRatio >= 1.35 &&
+      maxStepY <= 0.042 &&
+      jitterRMS <= 0.016 &&
+      flowCorr >= 0.90 &&
+      maxResidualRatio <= 0.24;
 
-    const quality = vertROM * Math.min(3.0, vertRatio) * meanZNCC * (isReliableBarLock ? 2.0 : 1.0);
+    const quality = (isReliableBarLock ? 5.0 : 1.0) * Math.max(0, flowCorr) * (1 - Math.min(0.8, maxResidualRatio)) * meanZNCC * Math.min(0.22, vertROM);
     if (!best || quality > best.quality) {
       best = {
         points: enriched,
         meanZNCC,
         vertROM,
         vertRatio,
+        flowCorr,
+        maxResidualRatio,
+        maxStepY,
         jitterRMS,
         isReliableBarLock,
         quality,
@@ -1124,12 +1232,15 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS) {
 }
 
 /**
- * Extracts vertical bar/lifter elevation via moving-pixel vertical shift correlation
- * between consecutive frames. Static torso/bench/walls contribute zero shift!
+ * Extracts vertical bar/plate elevation via horizontal-edge moving-pixel vertical shift
+ * correlation between consecutive frames.
+ * - Static torso / bench / walls have zero temporal diff -> ignored.
+ * - Vertical rack posts have zero vertical gradient (|dy| ≈ 0) -> ignored!
+ * - Horizontal barbell shaft + top/bottom plate rims have strong |dy| AND motion -> locked!
  */
 export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
   const n = frames.length;
-  const maxShift = Math.max(6, Math.round(h * 0.07));
+  const maxShift = Math.max(5, Math.round(h * 0.05));
   const yIntegrated = new Float64Array(n);
   yIntegrated[0] = 0;
 
@@ -1137,23 +1248,25 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
     const prev = frames[f - 1];
     const cur = frames[f];
 
-    // Collect moving pixels (high frame-to-frame difference)
     const activeCoords = [];
-    for (let y = maxShift; y < h - maxShift; y += 2) {
+    for (let y = maxShift + 1; y < h - maxShift - 1; y += 2) {
       const row = y * w;
       for (let x = 2; x < w - 2; x += 2) {
-        if (Math.abs(cur[row + x] - prev[row + x]) > 14) {
-          activeCoords.push(x, y);
-        }
+        const k = row + x;
+        if (Math.abs(cur[k] - prev[k]) <= 11) continue;
+        // Require horizontal-edge vertical gradient (barbell shaft & plate rims!)
+        const gyPrev = Math.abs(prev[k + w] - prev[k - w]);
+        const gyCur = Math.abs(cur[k + w] - cur[k - w]);
+        if (gyPrev + gyCur < 22) continue;
+        activeCoords.push(x, y);
       }
     }
 
-    if (activeCoords.length < 24) {
+    if (activeCoords.length < 20) {
       yIntegrated[f] = yIntegrated[f - 1];
       continue;
     }
 
-    // Find vertical shift `s` (pixels in image top-down coords) where prev(x, y) best matches cur(x, y + s)
     let bestS = 0;
     let bestErr = Infinity;
     const errs = new Float64Array(2 * maxShift + 1);
@@ -1172,7 +1285,6 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
       }
     }
 
-    // Sub-pixel parabolic refinement around bestS
     let refinedS = bestS;
     if (bestS > -maxShift && bestS < maxShift) {
       const eL = errs[bestS - 1 + maxShift];
@@ -1189,25 +1301,37 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
     yIntegrated[f] = yIntegrated[f - 1] + dyNorm;
   }
 
-  // Normalize integrated trajectory cleanly into [0.20, 0.80]
-  let minY = Infinity;
-  let maxY = -Infinity;
+  // Gentle linear drift removal only when clip begins and ends near rest height (typical single rep)
+  const totalDrift = yIntegrated[n - 1] - yIntegrated[0];
+  let minRaw = Infinity, maxRaw = -Infinity;
   for (let i = 0; i < n; i++) {
-    if (yIntegrated[i] < minY) minY = yIntegrated[i];
-    if (yIntegrated[i] > maxY) maxY = yIntegrated[i];
+    if (yIntegrated[i] < minRaw) minRaw = yIntegrated[i];
+    if (yIntegrated[i] > maxRaw) maxRaw = yIntegrated[i];
+  }
+  const rawSpan = Math.max(1e-4, maxRaw - minRaw);
+  const detrended = new Float64Array(n);
+  const applyDetrend = Math.abs(totalDrift) < rawSpan * 0.45;
+  for (let i = 0; i < n; i++) {
+    detrended[i] = yIntegrated[i] - (applyDetrend ? totalDrift * (i / Math.max(1, n - 1)) : 0);
+  }
+
+  let minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (detrended[i] < minY) minY = detrended[i];
+    if (detrended[i] > maxY) maxY = detrended[i];
   }
   const span = Math.max(1e-4, maxY - minY);
   const scale = Math.min(1.0, 0.55 / span);
 
   return times.map((t, i) => {
-    const yVal = 0.22 + (yIntegrated[i] - minY) * scale;
+    const yVal = 0.22 + (detrended[i] - minY) * scale;
     return {
       time: t,
       x: 0.5,
       y: yVal,
       smoothY: yVal,
       velocityNormY: 0,
-      confidence: 0.75,
+      confidence: 0.8,
     };
   });
 }
@@ -1260,54 +1384,52 @@ export async function trackPlateZNCC(video, calibration, liftTypeId, onProgress)
   const halfSize = Math.max(7, Math.min(22, Math.round(Math.min(calibration.normWidth * w, calibration.normHeight * h) * 0.48)));
   const tpl = extractTemplate(frames[anchorIdx], w, h, initCx, initCy, halfSize);
 
-  const tracked = new Array(frameCount);
-  tracked[anchorIdx] = {
-    time: times[anchorIdx],
-    x: calibration.centerX,
-    y: calibration.centerY,
-    smoothY: calibration.centerY,
-    velocityNormY: 0,
-    confidence: 1.0,
-  };
+  const xsRaw = new Array(frameCount);
+  const ysRaw = new Array(frameCount);
+  const confs = new Array(frameCount);
+  xsRaw[anchorIdx] = calibration.centerX;
+  ysRaw[anchorIdx] = calibration.centerY;
+  confs[anchorIdx] = 1.0;
 
-  const searchRadius = Math.max(12, Math.round(Math.max(w, h) * 0.11));
+  const searchRadius = Math.max(8, Math.round(Math.max(w, h) * 0.065));
 
   let cx = initCx;
   let cy = initCy;
   for (let i = anchorIdx + 1; i < frameCount; i++) {
-    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius);
-    if (match.score > 0.35) {
+    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius, 0.012);
+    if (match.score > 0.40) {
       cx = match.x;
       cy = match.y;
     }
-    tracked[i] = {
-      time: times[i],
-      x: cx / (w - 1),
-      y: 1.0 - cy / (h - 1),
-      smoothY: 1.0 - cy / (h - 1),
-      velocityNormY: 0,
-      confidence: Math.max(0, match.score),
-    };
+    xsRaw[i] = cx / (w - 1);
+    ysRaw[i] = 1.0 - cy / (h - 1);
+    confs[i] = Math.max(0, match.score);
   }
   if (onProgress) onProgress(0.86);
 
   cx = initCx;
   cy = initCy;
   for (let i = anchorIdx - 1; i >= 0; i--) {
-    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius);
-    if (match.score > 0.35) {
+    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius, 0.012);
+    if (match.score > 0.40) {
       cx = match.x;
       cy = match.y;
     }
-    tracked[i] = {
-      time: times[i],
-      x: cx / (w - 1),
-      y: 1.0 - cy / (h - 1),
-      smoothY: 1.0 - cy / (h - 1),
-      velocityNormY: 0,
-      confidence: Math.max(0, match.score),
-    };
+    xsRaw[i] = cx / (w - 1);
+    ysRaw[i] = 1.0 - cy / (h - 1);
+    confs[i] = Math.max(0, match.score);
   }
+
+  const xsClean = median3Filter(xsRaw);
+  const ysClean = median3Filter(ysRaw);
+  const tracked = times.map((t, i) => ({
+    time: t,
+    x: xsClean[i],
+    y: ysClean[i],
+    smoothY: ysClean[i],
+    velocityNormY: 0,
+    confidence: confs[i],
+  }));
 
   const enriched = enrichTrackPoints(tracked, sampleFPS);
   const reps = detectReps(enriched, liftTypeId, duration);
@@ -1347,24 +1469,28 @@ function extractTemplate(gray, w, h, cx, cy, r) {
   return { vals, norm: Math.sqrt(normSq) + 1e-6, side };
 }
 
-function findBestZNCC(gray, w, h, tpl, r, prevX, prevY, searchR) {
+function findBestZNCC(gray, w, h, tpl, r, prevX, prevY, searchR, distPenalty = 0) {
   const xMin = Math.max(r, prevX - searchR);
   const xMax = Math.min(w - 1 - r, prevX + searchR);
   const yMin = Math.max(r, prevY - searchR);
   const yMax = Math.min(h - 1 - r, prevY + searchR);
 
+  let bestObj = -2;
   let bestScore = -2;
   let bestX = prevX;
   let bestY = prevY;
   const tVals = tpl.vals;
   const tNorm = tpl.norm;
   const count = tVals.length;
+  const invR = 1 / Math.max(1, searchR);
 
   for (let cy = yMin; cy <= yMax; cy += 2) {
     for (let cx = xMin; cx <= xMax; cx += 2) {
-      const score = scoreZNCC(gray, w, cx, cy, r, tVals, tNorm, count);
-      if (score > bestScore) {
-        bestScore = score;
+      const raw = scoreZNCC(gray, w, cx, cy, r, tVals, tNorm, count);
+      const obj = raw - distPenalty * Math.hypot(cx - prevX, cy - prevY) * invR;
+      if (obj > bestObj) {
+        bestObj = obj;
+        bestScore = raw;
         bestX = cx;
         bestY = cy;
       }
@@ -1377,9 +1503,11 @@ function findBestZNCC(gray, w, h, tpl, r, prevX, prevY, searchR) {
   const ryMax = Math.min(yMax, bestY + 2);
   for (let cy = ryMin; cy <= ryMax; cy++) {
     for (let cx = rxMin; cx <= rxMax; cx++) {
-      const score = scoreZNCC(gray, w, cx, cy, r, tVals, tNorm, count);
-      if (score > bestScore) {
-        bestScore = score;
+      const raw = scoreZNCC(gray, w, cx, cy, r, tVals, tNorm, count);
+      const obj = raw - distPenalty * Math.hypot(cx - prevX, cy - prevY) * invR;
+      if (obj > bestObj) {
+        bestObj = obj;
+        bestScore = raw;
         bestX = cx;
         bestY = cy;
       }
