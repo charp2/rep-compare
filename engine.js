@@ -9,81 +9,81 @@
  * - 5 alignment modes with zero dead-time tails and exact 0%-50%-100% phase normalization
  */
 
-export const LIFT_TYPES = {
-  squat: {
-    id: 'squat',
-    label: 'Squat',
-    isConcentricFirst: false,
-    onsetLabel: 'Bottom',
-    defaultMVT: 0.30,
-    velocityPerRPE: 0.065,
-  },
-  bench: {
-    id: 'bench',
-    label: 'Bench',
-    isConcentricFirst: false,
-    onsetLabel: 'Chest Press',
-    defaultMVT: 0.17,
-    velocityPerRPE: 0.055,
-  },
-  deadlift: {
-    id: 'deadlift',
-    label: 'Deadlift',
-    isConcentricFirst: true,
-    onsetLabel: 'Lift-Off',
-    defaultMVT: 0.24,
-    velocityPerRPE: 0.060,
-  },
-  ohp: {
-    id: 'ohp',
-    label: 'OHP',
-    isConcentricFirst: true,
-    onsetLabel: 'Drive Start',
-    defaultMVT: 0.22,
-    velocityPerRPE: 0.060,
-  },
-  custom: {
-    id: 'custom',
-    label: 'Other',
-    isConcentricFirst: false,
-    onsetLabel: 'Onset',
-    defaultMVT: 0.25,
-    velocityPerRPE: 0.060,
-  },
+/**
+ * Motion patterns are detected automatically from the bar trajectory — the user never picks a lift.
+ *  - eccentricFirst: starts high, descends to a bottom, drives back up (squat, bench, …)
+ *  - concentricFirst: starts low, drives up to lockout (deadlift, press from the shoulders, …)
+ */
+export const MOTION_PATTERNS = {
+  eccentricFirst: { id: 'eccentricFirst', isConcentricFirst: false, onsetLabel: 'Bottom' },
+  concentricFirst: { id: 'concentricFirst', isConcentricFirst: true, onsetLabel: 'Lift-off' },
+};
+
+/**
+ * Velocity → RPE profiles (mean concentric velocity at RPE 10 = MVT, and m/s per RPE point).
+ * Picked internally from the detected pattern and, when the plate is measured, the bar's ROM.
+ * `typicalROM` is only used to estimate speed from rep timing when no plate could be measured.
+ */
+export const RPE_PROFILES = {
+  pressShortROM: { id: 'pressShortROM', label: 'bench-style', mvt: 0.17, perRPE: 0.05, typicalROM: 0.40 },
+  squatLongROM: { id: 'squatLongROM', label: 'squat-style', mvt: 0.30, perRPE: 0.07, typicalROM: 0.60 },
+  eccentricGeneric: { id: 'eccentricGeneric', label: 'descent-first', mvt: 0.22, perRPE: 0.06, typicalROM: 0.45 },
+  pullFromFloor: { id: 'pullFromFloor', label: 'pull-style', mvt: 0.17, perRPE: 0.05, typicalROM: 0.55 },
 };
 
 export const ALIGNMENT_MODES = [
   {
     id: 'concentricOnset',
-    shortTitle: 'Concentric',
-    subtitle: 'Locks bottom / lift-off in true 1× time — best for speed & RPE',
+    shortTitle: 'Drive',
+    subtitle: 'Both drives start together in real time — best for speed & RPE',
     isRealTime: true,
   },
   {
     id: 'repStart',
-    shortTitle: 'Rep Start',
-    subtitle: 'Locks start of descent in true 1× time — best for tempo & pause',
+    shortTitle: 'Start',
+    subtitle: 'Both reps start together in real time — compare tempo & pauses',
     isRealTime: true,
   },
   {
     id: 'lockout',
     shortTitle: 'Lockout',
-    subtitle: 'Locks finish together in true 1× time — see who starts driving earlier',
+    subtitle: 'Both finish together in real time — see who started driving first',
     isRealTime: true,
   },
   {
     id: 'phaseNormalized',
-    shortTitle: 'Phase 0–100%',
-    subtitle: 'Warps Start → Bottom → Lockout together — best for form & bar path',
+    shortTitle: 'Phase',
+    subtitle: 'Start → Bottom → Lockout warped together — compare form & bar path',
     isRealTime: false,
   },
-  {
-    id: 'manual',
-    shortTitle: 'Manual',
-    subtitle: 'Manual time offset in true 1× time — full frame-by-frame control',
-    isRealTime: true,
-  },
 ];
+
+/**
+ * Classifies the motion pattern from the direction of the first large excursion away from the
+ * starting bar height.
+ */
+export function classifyMotionPattern(points) {
+  if (!points || points.length < 8) return 'eccentricFirst';
+  const ys = points.map((p) => p.smoothY ?? p.y);
+  const n = ys.length;
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const span = maxY - minY;
+  if (span < 0.02) return 'eccentricFirst';
+  const head = ys.slice(0, Math.max(3, Math.round(n * 0.08))).sort((a, b) => a - b);
+  const startLevel = head[Math.floor(head.length / 2)];
+  for (let i = 0; i < n; i++) {
+    const d = ys[i] - startLevel;
+    if (Math.abs(d) >= span * 0.35) return d < 0 ? 'eccentricFirst' : 'concentricFirst';
+  }
+  return (startLevel - minY) >= (maxY - startLevel) ? 'eccentricFirst' : 'concentricFirst';
+}
+
+export function chooseRPEProfile(pattern, romMeters) {
+  if (pattern === 'concentricFirst') return RPE_PROFILES.pullFromFloor;
+  if (romMeters != null) return romMeters < 0.50 ? RPE_PROFILES.pressShortROM : RPE_PROFILES.squatLongROM;
+  return RPE_PROFILES.eccentricGeneric;
+}
 
 // MARK: - Single Source of Truth for Per-Clip Rep Anchors
 
@@ -245,11 +245,12 @@ export function clampMarkers(markers, clipDuration) {
 
 // MARK: - Hardened Rep Detection
 
-export function detectReps(points, liftTypeId, clipDuration) {
-  const lift = LIFT_TYPES[liftTypeId] || LIFT_TYPES.squat;
+export function detectReps(points, pattern = 'auto', clipDuration) {
+  const resolved = pattern === 'auto' ? classifyMotionPattern(points) : pattern;
+  const isConcentricFirst = resolved === 'concentricFirst';
   const safeDur = Math.max(0.2, clipDuration);
   if (!points || points.length < 8) {
-    return [fallbackRep(safeDur, lift)];
+    return [fallbackRep(safeDur, isConcentricFirst)];
   }
 
   const times = points.map((p) => p.time);
@@ -260,14 +261,14 @@ export function detectReps(points, liftTypeId, clipDuration) {
   const maxY = Math.max(...ys);
   const span = maxY - minY;
   if (span < 0.02) {
-    return [fallbackRep(safeDur, lift)];
+    return [fallbackRep(safeDur, isConcentricFirst)];
   }
 
-  const detected = lift.isConcentricFirst
+  const detected = isConcentricFirst
     ? detectConcentricFirstReps(times, ys, vys, span, safeDur)
     : detectEccentricFirstReps(times, ys, vys, span, safeDur);
 
-  return detected.length > 0 ? detected : [fallbackRep(safeDur, lift)];
+  return detected.length > 0 ? detected : [fallbackRep(safeDur, isConcentricFirst)];
 }
 
 export function primaryRepIndex(reps) {
@@ -446,19 +447,22 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
     // 6. Rep Start (TOP / lockout right before eccentric descent — NEVER at the bottom!)
     let peakDownIdx = prePeakIdx;
     let peakDownSpeed = 0;
+    // Only look in the mid-descent band: a quick unrack/settle wobble near the top of the
+    // clip must not be mistaken for the descent itself.
+    const midBandTop = bottomY + eccSpan * 0.75;
     for (let j = prePeakIdx; j <= bIdx; j++) {
-      if (-vys[j] > peakDownSpeed) {
+      if (ys[j] <= midBandTop && -vys[j] > peakDownSpeed) {
         peakDownSpeed = -vys[j];
         peakDownIdx = j;
       }
     }
 
-    const startVelThresh = Math.max(peakDownSpeed * 0.08, 0.008);
+    const startVelThresh = Math.max(peakDownSpeed * 0.18, 0.008);
     let startIdx = prePeakIdx;
     if (peakDownIdx > prePeakIdx) {
       let j = peakDownIdx;
       while (j >= prePeakIdx) {
-        const nearTop = prePeakY - ys[j] <= eccSpan * 0.06;
+        const nearTop = ys[j] >= bottomY + eccSpan * 0.70;
         if (nearTop && (-vys[j] <= startVelThresh || vys[j] >= 0)) {
           startIdx = j;
           break;
@@ -583,8 +587,8 @@ function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
   });
 }
 
-function fallbackRep(duration, lift) {
-  const markers = lift.isConcentricFirst
+function fallbackRep(duration, isConcentricFirst) {
+  const markers = isConcentricFirst
     ? { repStart: duration * 0.18, concentricOnset: duration * 0.24, lockout: duration * 0.78 }
     : { repStart: duration * 0.15, concentricOnset: duration * 0.50, lockout: duration * 0.85 };
   return { index: 0, title: 'Rep 1', prominence: 0, markers };
@@ -592,8 +596,8 @@ function fallbackRep(duration, lift) {
 
 // MARK: - Unified Alignment Engine (All 5 Modes Share `getRepAnchors`)
 
-export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0) {
-  const lift = LIFT_TYPES[liftTypeId] || LIFT_TYPES.squat;
+export function buildTimeline(clipA, clipB, mode, manualOffsetB = 0) {
+  const bothEccentricFirst = clipA.motionPattern !== 'concentricFirst' && clipB.motionPattern !== 'concentricFirst';
   const a = getRepAnchors(clipA);
   const b = getRepAnchors(clipB);
 
@@ -602,7 +606,7 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
   if (mode === 'phaseNormalized') {
     // Exact 0% -> 50% -> 100% warp for eccentric-first lifts (Start -> Bottom -> Lockout),
     // with ZERO dead-time pre-roll/post-roll so Phase 0% is always Start, 50% is Bottom, 100% is Lockout!
-    const hasEcc = !lift.isConcentricFirst && a.eccDuration >= 0.06 && b.eccDuration >= 0.06;
+    const hasEcc = bothEccentricFirst && a.eccDuration >= 0.06 && b.eccDuration >= 0.06;
     const avgCon = Math.max(0.50, 0.5 * (a.conDuration + b.conDuration));
     const avgEcc = hasEcc ? Math.max(0.50, 0.5 * (a.eccDuration + b.eccDuration)) : 0;
     // Equal half-duration guarantees Phase 50% = exact Bottom, Phase 65% = 30% press, Phase 83% = 66% press!
@@ -611,7 +615,6 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
 
     timeline = {
       mode,
-      liftTypeId,
       hasEcc,
       duration: totalDuration,
       syncAnchorMasterTime: hasEcc ? halfDur : 0,
@@ -631,7 +634,6 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
     const afterAnchor = Math.max(a.conDuration, b.conDuration);
     timeline = {
       mode,
-      liftTypeId,
       hasEcc: false,
       duration: preLead + afterAnchor,
       syncAnchorMasterTime: preLead,
@@ -651,7 +653,6 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
     const afterAnchor = Math.max(a.totalDuration, b.totalDuration);
     timeline = {
       mode,
-      liftTypeId,
       hasEcc: false,
       duration: preLead + afterAnchor,
       syncAnchorMasterTime: preLead,
@@ -671,7 +672,6 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
     const beforeAnchor = Math.max(a.conDuration, b.conDuration) + 0.15;
     timeline = {
       mode,
-      liftTypeId,
       hasEcc: false,
       duration: beforeAnchor,
       syncAnchorMasterTime: beforeAnchor,
@@ -693,7 +693,6 @@ export function buildTimeline(clipA, clipB, mode, liftTypeId, manualOffsetB = 0)
     const afterAnchor = Math.max(a.conDuration, Math.max(0.15, b.lockout - anchorB));
     timeline = {
       mode,
-      liftTypeId,
       hasEcc: false,
       duration: beforeAnchor + afterAnchor,
       syncAnchorMasterTime: beforeAnchor,
@@ -782,52 +781,45 @@ function sampleTimeline(tl, masterTime) {
 
 // MARK: - Velocity & RPE Estimator
 
-export function computeClipMetrics(clip, liftTypeId) {
-  const lift = LIFT_TYPES[liftTypeId] || LIFT_TYPES.squat;
+/**
+ * Per-clip speed & RPE. With an automatically measured plate we use true m/s; otherwise mean
+ * velocity is estimated from rep timing with a typical ROM for the detected pattern (flagged as
+ * `isTimingEstimate`, and the UI shows rep time instead of m/s).
+ */
+export function computeClipMetrics(clip) {
   const anc = getRepAnchors(clip);
   const ecc = anc.eccDuration;
   const con = anc.conDuration;
   const total = anc.totalDuration;
+  const cal = clip.plateCalibration && clip.plateCalibration.metersPerNormY ? clip.plateCalibration : null;
 
-  if (!clip.plateCalibration || !clip.plateCalibration.metersPerNormY) {
-    return {
-      eccentricDuration: ecc,
-      concentricDuration: con,
-      totalDuration: total,
-      meanConcentricVelocity: null,
-      peakConcentricVelocity: null,
-      minStickingVelocity: null,
-      displacementMeters: null,
-      estimatedRPE: null,
-      isMetricCalibrated: false,
-    };
-  }
-
-  const scale = clip.plateCalibration.metersPerNormY;
-  const steps = Math.max(20, Math.round(con * 50));
-  const vels = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = anc.bottom + (i / steps) * con;
-    const pt = interpolatePoint(clip.points, t);
-    if (pt) vels.push(pt.velocityNormY * scale);
-  }
-
-  const startY = interpolatePoint(clip.points, anc.bottom)?.smoothY ?? 0;
-  const endY = interpolatePoint(clip.points, anc.lockout)?.smoothY ?? startY;
-  const disp = Math.max(0, (endY - startY) * scale);
-  const posV = vels.map((v) => Math.max(0, v));
-  const intMean = posV.length ? posV.reduce((s, v) => s + v, 0) / posV.length : 0;
-  const mcv = disp > 0.05 ? disp / con : intMean;
-  const peak = posV.length ? Math.max(...posV) : mcv;
-
-  const s0 = Math.floor(vels.length * 0.18);
-  const s1 = Math.max(s0, Math.floor(vels.length * 0.82));
+  let mcv = null;
+  let peak = null;
   let minSticky = null;
-  if (s1 > s0) {
-    minSticky = Math.max(0, Math.min(...vels.slice(s0, s1 + 1)));
+  let disp = null;
+  if (cal) {
+    const scale = cal.metersPerNormY;
+    const steps = Math.max(20, Math.round(con * 50));
+    const vels = [];
+    for (let i = 0; i <= steps; i++) {
+      const pt = interpolatePoint(clip.points, anc.bottom + (i / steps) * con);
+      if (pt) vels.push(pt.velocityNormY * scale);
+    }
+    const startY = interpolatePoint(clip.points, anc.bottom)?.smoothY ?? 0;
+    const endY = interpolatePoint(clip.points, anc.lockout)?.smoothY ?? startY;
+    disp = Math.max(0, (endY - startY) * scale);
+    const posV = vels.map((v) => Math.max(0, v));
+    const intMean = posV.length ? posV.reduce((s2, v) => s2 + v, 0) / posV.length : 0;
+    mcv = disp > 0.05 ? disp / con : intMean;
+    peak = posV.length ? Math.max(...posV) : mcv;
+    const s0 = Math.floor(vels.length * 0.18);
+    const s1 = Math.max(s0, Math.floor(vels.length * 0.82));
+    if (s1 > s0) minSticky = Math.max(0, Math.min(...vels.slice(s0, s1 + 1)));
   }
 
-  const estRPE = clampRPE(10.0 - (mcv - lift.defaultMVT) / lift.velocityPerRPE);
+  const profile = chooseRPEProfile(clip.motionPattern, disp);
+  const speedForRPE = mcv != null ? mcv : profile.typicalROM / con;
+  const estimatedRPE = clampRPE(10.0 - (speedForRPE - profile.mvt) / profile.perRPE);
 
   return {
     eccentricDuration: ecc,
@@ -837,60 +829,52 @@ export function computeClipMetrics(clip, liftTypeId) {
     peakConcentricVelocity: peak,
     minStickingVelocity: minSticky,
     displacementMeters: disp,
-    estimatedRPE: estRPE,
-    isMetricCalibrated: true,
+    estimatedRPE,
+    isMetricCalibrated: Boolean(cal),
+    isTimingEstimate: !cal,
+    profile,
   };
 }
 
-export function compareMetrics(clipA, clipB, liftTypeId, anchorClipARPE = null) {
-  const lift = LIFT_TYPES[liftTypeId] || LIFT_TYPES.squat;
-  const mA = computeClipMetrics(clipA, liftTypeId);
-  const mB = computeClipMetrics(clipB, liftTypeId);
+/**
+ * Compares both reps. If the user tells us Rep A's actual RPE, both estimates shift by the same
+ * offset (keeps the measured difference, removes the population-model bias).
+ */
+export function compareMetrics(clipA, clipB, anchorClipARPE = null) {
+  const mA = computeClipMetrics(clipA);
+  const mB = computeClipMetrics(clipB);
+
+  // Use one shared profile so both reps are judged on the same scale
+  const sharedProfile = mA.profile.id === mB.profile.id ? mA.profile : chooseRPEProfile(clipA.motionPattern, mA.displacementMeters ?? mB.displacementMeters);
+  const bothMetric = mA.isMetricCalibrated && mB.isMetricCalibrated;
+  const speedA = bothMetric ? mA.meanConcentricVelocity : sharedProfile.typicalROM / mA.concentricDuration;
+  const speedB = bothMetric ? mB.meanConcentricVelocity : sharedProfile.typicalROM / mB.concentricDuration;
+  let rpeA = clampRPE(10.0 - (speedA - sharedProfile.mvt) / sharedProfile.perRPE);
+  let rpeB = clampRPE(10.0 - (speedB - sharedProfile.mvt) / sharedProfile.perRPE);
+  const isAnchored = anchorClipARPE != null;
+  if (isAnchored) {
+    const offset = anchorClipARPE - rpeA;
+    rpeA = clampRPE(anchorClipARPE);
+    rpeB = clampRPE(rpeB + offset);
+  }
 
   const concentricDurationDelta = mB.concentricDuration - mA.concentricDuration;
+  // Positive => B's concentric was faster than A's
   const durationSpeedChangePct = ((mA.concentricDuration / Math.max(0.05, mB.concentricDuration)) - 1.0) * 100.0;
-
-  let meanVelocityDelta = null;
-  if (mA.meanConcentricVelocity != null && mB.meanConcentricVelocity != null) {
-    meanVelocityDelta = mB.meanConcentricVelocity - mA.meanConcentricVelocity;
-  }
-
-  let resolvedRPEA = mA.estimatedRPE;
-  let resolvedRPEB = mB.estimatedRPE;
-  let deltaRPE = null;
-  let isAnchored = false;
-
-  if (mA.meanConcentricVelocity != null && mB.meanConcentricVelocity != null) {
-    if (anchorClipARPE != null) {
-      const estB = clampRPE(anchorClipARPE - (mB.meanConcentricVelocity - mA.meanConcentricVelocity) / lift.velocityPerRPE);
-      resolvedRPEA = anchorClipARPE;
-      resolvedRPEB = estB;
-      deltaRPE = estB - anchorClipARPE;
-      isAnchored = true;
-    } else if (mA.estimatedRPE != null && mB.estimatedRPE != null) {
-      deltaRPE = mB.estimatedRPE - mA.estimatedRPE;
-    }
-  } else if (anchorClipARPE != null) {
-    const ratio = mA.concentricDuration / Math.max(0.05, mB.concentricDuration);
-    const proxyA = Math.max(lift.defaultMVT, lift.defaultMVT + (10.0 - anchorClipARPE) * lift.velocityPerRPE);
-    const proxyB = proxyA * ratio;
-    const estB = clampRPE(anchorClipARPE - (proxyB - proxyA) / lift.velocityPerRPE);
-    resolvedRPEA = anchorClipARPE;
-    resolvedRPEB = estB;
-    deltaRPE = estB - anchorClipARPE;
-    isAnchored = true;
-  }
+  const meanVelocityDelta = bothMetric ? mB.meanConcentricVelocity - mA.meanConcentricVelocity : null;
 
   return {
     metricsA: mA,
     metricsB: mB,
+    bothMetric,
     concentricDurationDelta,
     durationSpeedChangePct,
     meanVelocityDelta,
-    resolvedRPEA,
-    resolvedRPEB,
-    deltaRPE,
+    resolvedRPEA: rpeA,
+    resolvedRPEB: rpeB,
+    deltaRPE: Math.round((rpeB - rpeA) * 10) / 10,
     isAnchored,
+    profile: sharedProfile,
   };
 }
 
@@ -900,26 +884,124 @@ function clampRPE(val) {
 
 // MARK: - Video Frame Decoding & Real Barbell Tracking
 
-export function seekVideoOnce(video, targetTime, timeoutMs = 1200) {
+export const seekStats = { timeouts: 0, seeks: 0 };
+
+export function seekVideoOnce(video, targetTime, timeoutMs = 2500) {
   return new Promise((resolve) => {
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime + 1;
     const clamped = Math.max(0, Math.min(Math.max(0, dur - 0.01), targetTime));
-    if (Math.abs(video.currentTime - clamped) < 0.008 && video.readyState >= 2) {
+    if (Math.abs(video.currentTime - clamped) < 0.008 && video.readyState >= 2 && !video.seeking) {
       resolve();
       return;
     }
+    seekStats.seeks++;
     let done = false;
-    const finish = () => {
+    const finish = (timedOut) => {
       if (done) return;
       done = true;
-      video.removeEventListener('seeked', finish);
+      if (timedOut === true) seekStats.timeouts++;
+      video.removeEventListener('seeked', onSeeked);
       clearTimeout(timer);
       resolve();
     };
-    const timer = setTimeout(finish, timeoutMs);
-    video.addEventListener('seeked', finish, { once: true });
+    const onSeeked = () => finish(false);
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    video.addEventListener('seeked', onSeeked);
     video.currentTime = clamped;
   });
+}
+
+export const captureStats = { played: 0, playFailed: 0, filledBySeek: 0, captured: 0 };
+
+/**
+ * Visits every time in `gridTimes` (ascending) and calls `onFrame(i, video)` once per slot while
+ * that frame is on the video element. Fast path: plays the muted clip through the range and
+ * captures frames as they are presented (one decode pass instead of N seeks). Any slots the
+ * playback pass missed are filled by seeking, so the result is always complete.
+ * `onFrame` must read the frame synchronously (drawImage / getImageData / createImageBitmap).
+ */
+export async function captureFrameGrid(video, gridTimes, onFrame, { onProgress, rate = 1, strict = true } = {}) {
+  const n = gridTimes.length;
+  const filled = new Uint8Array(n);
+  let count = 0;
+  const mark = (i, mediaTime) => {
+    if (i < 0 || i >= n || filled[i]) return;
+    onFrame(i, video, mediaTime);
+    filled[i] = 1;
+    count++;
+    if (onProgress) onProgress(count / n);
+  };
+
+  const canPlayCapture = n >= 6 && typeof video.requestVideoFrameCallback === 'function';
+  if (canPlayCapture) {
+    const t0 = gridTimes[0];
+    const t1 = gridTimes[n - 1];
+    const step = n > 1 ? (t1 - t0) / (n - 1) : 0.05;
+    try {
+      await seekVideoOnce(video, Math.max(0, t0 - 0.02));
+      video.muted = true;
+      video.playbackRate = rate;
+      await new Promise((resolve, reject) => {
+        let finished = false;
+        let handle = 0;
+        let lastMediaTime = -1;
+        let frameDur = 1 / 60; // refined to the true source frame duration as frames arrive
+        const end = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(guard);
+          if (handle && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(handle);
+          video.removeEventListener('ended', end);
+          video.pause();
+          resolve();
+        };
+        const guard = setTimeout(end, ((t1 - t0) / rate) * 1000 * 3 + 3000);
+        const onVF = (_now, meta) => {
+          if (finished) return;
+          const mt = meta.mediaTime;
+          if (mt > lastMediaTime) {
+            if (lastMediaTime >= 0) frameDur = Math.min(frameDur, Math.max(1 / 480, mt - lastMediaTime));
+            lastMediaTime = mt;
+            // Same rule a seek uses: slot i gets the frame whose display interval [mt, mt+frameDur)
+            // contains its time. Slots the pass misses (dropped frames) are filled by seeking,
+            // which lands on the very same frame — so results never depend on playback timing.
+            const eps = 1e-4;
+            const iLo = Math.max(0, Math.ceil((mt - t0 - eps) / Math.max(1e-6, step)));
+            const iHi = Math.min(n - 1, Math.floor((mt + frameDur - t0 - eps) / Math.max(1e-6, step)));
+            for (let i = iLo; i <= iHi; i++) {
+              if (gridTimes[i] >= mt - eps && gridTimes[i] < mt + frameDur - eps) mark(i, mt);
+            }
+            if (!strict) {
+              // Display-only capture: a slot whose exact frame was dropped takes this frame if
+              // it is within half a grid step (≤ 1 source frame off — visually identical).
+              const j = Math.round((mt - t0) / Math.max(1e-6, step));
+              if (j >= 0 && j < n && !filled[j] && Math.abs(gridTimes[j] - mt) <= step * 0.5) mark(j, mt);
+              if (j - 1 >= 0 && !filled[j - 1] && mt - gridTimes[j - 1] <= step * 0.75) mark(j - 1, mt);
+            }
+          }
+          if (mt >= t1 - 1e-3 || count >= n) { end(); return; }
+          handle = video.requestVideoFrameCallback(onVF);
+        };
+        video.addEventListener('ended', end);
+        handle = video.requestVideoFrameCallback(onVF);
+        const p = video.play();
+        if (p && p.catch) p.catch((err) => { if (!finished) { finished = true; clearTimeout(guard); reject(err); } });
+      });
+      captureStats.played++;
+    } catch (_) {
+      captureStats.playFailed++;
+      try { video.pause(); } catch (_) { /* ignore */ }
+    }
+    video.playbackRate = 1;
+  }
+
+  captureStats.captured += count;
+  for (let i = 0; i < n; i++) {
+    if (filled[i]) continue;
+    await seekVideoOnce(video, gridTimes[i]);
+    captureStats.filledBySeek++;
+    mark(i, gridTimes[i]);
+  }
 }
 
 /**
@@ -931,7 +1013,7 @@ export function seekVideoOnce(video, targetTime, timeoutMs = 1200) {
  *
  * Only sets `hasReliableBarTrack = true` when a genuine barbell/plate lock passes gating.
  */
-export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
+export async function analyzeVideoAuto(video, onProgress) {
   const duration = Math.max(0.2, video.duration || 1);
   const aspect = (video.videoWidth || 1080) / Math.max(1, video.videoHeight || 1920);
   const longSide = 160;
@@ -946,21 +1028,30 @@ export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-  const frames = [];
-  const times = [];
-
+  const gridTimes = [];
   for (let i = 0; i < frameCount; i++) {
-    const t = (i / Math.max(1, frameCount - 1)) * Math.max(0.05, duration - 0.03);
-    await seekVideoOnce(video, t);
-    ctx.drawImage(video, 0, 0, w, h);
+    gridTimes.push((i / Math.max(1, frameCount - 1)) * Math.max(0.05, duration - 0.03));
+  }
+  const frames = new Array(frameCount);
+  const times = new Array(frameCount);
+
+  await captureFrameGrid(video, gridTimes, (i, v) => {
+    ctx.drawImage(v, 0, 0, w, h);
     const img = ctx.getImageData(0, 0, w, h).data;
     const gray = new Float32Array(w * h);
     for (let p = 0, q = 0; p < img.length; p += 4, q++) {
       gray[q] = img[p] * 0.299 + img[p + 1] * 0.587 + img[p + 2] * 0.114;
     }
-    frames.push(gray);
-    times.push(t);
-    if (onProgress) onProgress(((i + 1) / frameCount) * 0.62);
+    frames[i] = gray;
+    // Grid time (not presentation time) so the playback and seek paths give identical results.
+    times[i] = gridTimes[i];
+  }, {
+    rate: duration > 8 ? 2 : 1,
+    onProgress: onProgress ? (f) => onProgress(f * 0.62) : null,
+  });
+  // Guarantee strictly increasing times (velocity math divides by dt).
+  for (let i = 1; i < frameCount; i++) {
+    if (!(times[i] > times[i - 1] + 1e-4)) times[i] = times[i - 1] + 1e-3;
   }
 
   // Stage 1: Compute horizontal-edge moving-pixel vertical optical flow (ignores vertical rack posts & static torso!)
@@ -987,17 +1078,37 @@ export async function analyzeVideoAuto(video, liftTypeId, onProgress) {
     trackingSource = 'autoFlow';
   }
 
-  // Always detect rep timestamps from the clean, drift-free horizontal-edge optical flow
-  // (or verified high-correlation bar track when correlation >= 0.96)
-  const repSignal = (rigidResult && rigidResult.isReliableBarLock && rigidResult.flowCorr >= 0.96)
-    ? rigidResult.points
-    : flowPoints;
-  const reps = detectReps(repSignal, liftTypeId, duration);
+  // Lift pattern is read from the drift-free flow signal — never asked from the user.
+  const motionPattern = classifyMotionPattern(flowPoints);
+  // Rep timestamps come from the drift-free flow signal; the rigid bar track may refine them
+  // only when it agrees (every marker within 0.25 s) — a bad patch lock can never hijack timing.
+  const flowReps = detectReps(flowPoints, motionPattern, duration);
+  let repSignal = flowPoints;
+  let reps = flowReps;
+  if (rigidResult && rigidResult.isReliableBarLock && rigidResult.flowCorr >= 0.96) {
+    const rigidReps = detectReps(rigidResult.points, motionPattern, duration);
+    const fm = flowReps[primaryRepIndex(flowReps)].markers;
+    const rm = rigidReps[primaryRepIndex(rigidReps)].markers;
+    const agree = rigidReps.length === flowReps.length
+      && ['repStart', 'concentricOnset', 'lockout'].every((k) => Math.abs(fm[k] - rm[k]) <= 0.25);
+    if (agree) {
+      repSignal = rigidResult.points;
+      reps = rigidReps;
+    }
+  }
   const idx = primaryRepIndex(reps);
   if (onProgress) onProgress(1.0);
 
   return {
+    motionPattern,
+    flowPoints,
+    rigidDiagnostics: rigidResult ? {
+      flowCorr: rigidResult.flowCorr, maxResidualRatio: rigidResult.maxResidualRatio, meanZNCC: rigidResult.meanZNCC,
+      vertROM: rigidResult.vertROM, vertRatio: rigidResult.vertRatio, maxStepY: rigidResult.maxStepY, jitterRMS: rigidResult.jitterRMS,
+    } : null,
     points: chosenPoints,
+    repSignalSource: repSignal === flowPoints ? 'flow' : 'rigid',
+    repSignal,
     detectedReps: reps,
     selectedRepIndex: idx,
     markers: reps[idx].markers,
@@ -1209,7 +1320,7 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
       maxStepY <= 0.042 &&
       jitterRMS <= 0.016 &&
       flowCorr >= 0.90 &&
-      maxResidualRatio <= 0.24;
+      maxResidualRatio <= 0.26;
 
     const quality = (isReliableBarLock ? 5.0 : 1.0) * Math.max(0, flowCorr) * (1 - Math.min(0.8, maxResidualRatio)) * meanZNCC * Math.min(0.22, vertROM);
     if (!best || quality > best.quality) {
@@ -1336,113 +1447,325 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
   });
 }
 
-/**
- * 1-Tap 450mm Plate ZNCC Template Tracker (Zero-mean Normalized Cross-Correlation).
- * Explicitly locks onto the user-selected barbell plate -> sets `hasReliableBarTrack = true`.
- */
-export async function trackPlateZNCC(video, calibration, liftTypeId, onProgress) {
-  const duration = Math.max(0.2, video.duration || 1);
-  const aspect = (video.videoWidth || 1080) / Math.max(1, video.videoHeight || 1920);
-  const longSide = 220;
-  const w = aspect >= 1 ? longSide : Math.max(96, Math.round(longSide * aspect));
-  const h = aspect >= 1 ? Math.max(96, Math.round(longSide / aspect)) : longSide;
+// MARK: - Automatic 450 mm Plate Calibration (Zero User Input)
 
+/**
+ * Decodes one frame at (w × h) and returns RGB + luma planes.
+ */
+async function grabFrameRGB(video, t, w, h, ctx) {
+  await seekVideoOnce(video, t);
+  ctx.drawImage(video, 0, 0, w, h);
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const n = w * h;
+  const r = new Float32Array(n);
+  const g = new Float32Array(n);
+  const b = new Float32Array(n);
+  const gray = new Float32Array(n);
+  for (let p = 0, q = 0; q < n; p += 4, q++) {
+    r[q] = img[p];
+    g[q] = img[p + 1];
+    b[q] = img[p + 2];
+    gray[q] = img[p] * 0.299 + img[p + 1] * 0.587 + img[p + 2] * 0.114;
+  }
+  return { r, g, b, gray, w, h };
+}
+
+/**
+ * Edge map of ONLY the layer that changed between two frames of the same rep.
+ * Static gym background (rack uprights, walls, bench) has zero temporal change -> removed,
+ * so plate rims and the bar dominate.
+ */
+export function buildMovingEdgeMap(F, G) {
+  const { w, h } = F;
+  const n = w * h;
+  const diff = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    diff[k] = (Math.abs(F.r[k] - G.r[k]) + Math.abs(F.g[k] - G.g[k]) + Math.abs(F.b[k] - G.b[k])) / 3;
+  }
+  const mag = new Float32Array(n);
+  const gxA = new Float32Array(n);
+  const gyA = new Float32Array(n);
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const k = y * w + x;
+      // 3×3 mean temporal change around the pixel
+      let ch = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const row = k + dy * w;
+        ch += diff[row - 1] + diff[row] + diff[row + 1];
+      }
+      ch /= 9;
+      if (ch < 12) continue;
+      // Sobel gradient on luma
+      const gr = F.gray;
+      const gx = (gr[k - w + 1] + 2 * gr[k + 1] + gr[k + w + 1]) - (gr[k - w - 1] + 2 * gr[k - 1] + gr[k + w - 1]);
+      const gy = (gr[k + w - 1] + 2 * gr[k + w] + gr[k + w + 1]) - (gr[k - w - 1] + 2 * gr[k - w] + gr[k - w + 1]);
+      const m = Math.hypot(gx, gy) / 4;
+      if (m < 9) continue;
+      mag[k] = m;
+      gxA[k] = gx;
+      gyA[k] = gy;
+    }
+  }
+  return { mag, gx: gxA, gy: gyA, w, h };
+}
+
+const ELLIPSE_SAMPLES = 64;
+const ELLIPSE_COS = Array.from({ length: ELLIPSE_SAMPLES }, (_, i) => Math.cos((i / ELLIPSE_SAMPLES) * Math.PI * 2));
+const ELLIPSE_SIN = Array.from({ length: ELLIPSE_SAMPLES }, (_, i) => Math.sin((i / ELLIPSE_SAMPLES) * Math.PI * 2));
+
+/**
+ * Scores an axis-aligned ellipse (centre cx,cy; semi-axes a horizontal, b vertical) against an
+ * oriented moving-edge map: a sample counts as a hit only if a moving edge sits on the contour
+ * (±1 px along the normal) with its gradient aligned to the ellipse normal.
+ */
+function scoreEllipse(E, cx, cy, a, b, minInFrame = 0.55) {
+  const { mag, gx, gy, w, h } = E;
+  let valid = 0, hits = 0, topValid = 0, topHits = 0, botValid = 0, botHits = 0;
+  for (let i = 0; i < ELLIPSE_SAMPLES; i++) {
+    const c = ELLIPSE_COS[i];
+    const s = ELLIPSE_SIN[i];
+    const px = cx + a * c;
+    const py = cy + b * s;
+    if (px < 2 || py < 2 || px > w - 3 || py > h - 3) continue;
+    valid++;
+    let nx = c / Math.max(1e-3, a);
+    let ny = s / Math.max(1e-3, b);
+    const nl = Math.hypot(nx, ny) || 1;
+    nx /= nl;
+    ny /= nl;
+    const isTop = s < -0.64;
+    const isBot = s > 0.64;
+    if (isTop) topValid++;
+    if (isBot) botValid++;
+    let hit = false;
+    for (let d = -1; d <= 1 && !hit; d++) {
+      const qx = Math.round(px + nx * d);
+      const qy = Math.round(py + ny * d);
+      const k = qy * w + qx;
+      const m = mag[k];
+      if (m <= 0) continue;
+      const align = Math.abs(gx[k] * nx + gy[k] * ny) / (m * 4);
+      if (align >= 0.78) hit = true;
+    }
+    if (hit) {
+      hits++;
+      if (isTop) topHits++;
+      if (isBot) botHits++;
+    }
+  }
+  if (valid < ELLIPSE_SAMPLES * minInFrame || topValid < 4) return null;
+  return {
+    coverage: hits / valid,
+    topCov: topHits / topValid,
+    botCov: botValid ? botHits / botValid : 0,
+    inFrame: valid / ELLIPSE_SAMPLES,
+  };
+}
+
+/**
+ * Finds the best plate-like ellipse in a moving-edge map. Candidates are seeded from vertical
+ * pairs of horizontal moving edges (the plate's top & bottom rims), which keeps the search fast,
+ * then refined locally. Returns vertical semi-axis `b` = true plate radius in pixels even when the
+ * camera sees the plate obliquely (yaw foreshortens only the horizontal axis).
+ */
+export function findPlateEllipse(E, opts = {}) {
+  const { w, h, mag, gx, gy } = E;
+  const bMin = Math.max(8, Math.round((opts.minNormDiam ?? 0.05) * h * 0.5));
+  const bMax = Math.round((opts.maxNormDiam ?? 0.30) * h * 0.5);
+  const yBand = opts.yBand || [0, h - 1];
+  const kValues = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
+  // Column-wise horizontal moving edges (|gy| dominant)
+  const colEdges = Array.from({ length: w }, () => []);
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const k = y * w + x;
+      if (mag[k] <= 0) continue;
+      if (Math.abs(gy[k]) < Math.abs(gx[k]) * 1.6) continue;
+      colEdges[x].push(y);
+    }
+  }
+
+  const seeds = [];
+  for (let x = 2; x < w - 2; x += 1) {
+    const ys = colEdges[x];
+    if (ys.length < 2) continue;
+    // collapse runs of adjacent pixels into single edge positions
+    const edges = [];
+    for (const y of ys) {
+      if (edges.length && y - edges[edges.length - 1].y1 <= 1) edges[edges.length - 1].y1 = y;
+      else edges.push({ y0: y, y1: y });
+    }
+    const pos = edges.map((e) => 0.5 * (e.y0 + e.y1));
+    for (let i = 0; i < pos.length; i++) {
+      for (let j = i + 1; j < pos.length; j++) {
+        const b = 0.5 * (pos[j] - pos[i]);
+        if (b < bMin) continue;
+        if (b > bMax) break;
+        const cy = 0.5 * (pos[i] + pos[j]);
+        if (cy < yBand[0] || cy > yBand[1]) continue;
+        seeds.push({ cx: x, cy, b });
+      }
+    }
+  }
+  if (seeds.length === 0) return null;
+
+  // Subsample seeds if there are a lot of them (keeps phones fast)
+  const stride = Math.max(1, Math.ceil(seeds.length / 9000));
+  let scored = [];
+  for (let s = 0; s < seeds.length; s += stride) {
+    const sd = seeds[s];
+    for (const kk of kValues) {
+      const a = sd.b * kk;
+      const sc = scoreEllipse(E, sd.cx, sd.cy, a, sd.b);
+      if (!sc || sc.topCov < 0.3 || sc.botCov < 0.3) continue;
+      scored.push({ cx: sd.cx, cy: sd.cy, a, b: sd.b, ...sc });
+    }
+  }
+  if (scored.length === 0) return null;
+  scored.sort((p, q) => q.coverage - p.coverage);
+  scored = scored.slice(0, 12);
+
+  // Local refinement of the best candidates
+  let best = null;
+  for (const c of scored) {
+    let cur = c;
+    for (let iter = 0; iter < 3; iter++) {
+      let improved = false;
+      for (const dcx of [-1, 0, 1]) {
+        for (const dcy of [-1, 0, 1]) {
+          for (const db of [-1, 0, 1]) {
+            for (const dk of [-0.05, 0, 0.05]) {
+              const b = cur.b + db;
+              const k = Math.max(0.45, Math.min(1.08, cur.a / cur.b + dk));
+              if (b < bMin || b > bMax) continue;
+              const sc = scoreEllipse(E, cur.cx + dcx, cur.cy + dcy, k * b, b);
+              if (sc && sc.coverage > cur.coverage + 1e-6 && sc.topCov >= 0.3 && sc.botCov >= 0.3) {
+                cur = { cx: cur.cx + dcx, cy: cur.cy + dcy, a: k * b, b, ...sc };
+                improved = true;
+              }
+            }
+          }
+        }
+      }
+      if (!improved) break;
+    }
+    // Mild preference for larger rims (outer plate edge beats inner hub rings)
+    const rank = cur.coverage * (1 + 0.12 * (cur.b / Math.max(1, bMax)));
+    if (!best || rank > best.rank) best = { ...cur, rank };
+  }
+  return best;
+}
+
+/**
+ * Centre-only search for an ellipse of KNOWN shape (a, b) — used to re-find the same plate at
+ * the bottom of the rep, where it is often partly cut off by the frame edge or the lifter.
+ */
+function findShapedEllipse(E, a, b, xRange, yRange) {
+  let best = null;
+  for (let cy = Math.round(yRange[0]); cy <= Math.round(yRange[1]); cy++) {
+    for (let cx = Math.round(xRange[0]); cx <= Math.round(xRange[1]); cx++) {
+      const sc = scoreEllipse(E, cx, cy, a, b, 0.35);
+      if (!sc || sc.topCov < 0.35) continue;
+      if (!best || sc.coverage > best.coverage) best = { cx, cy, a, b, ...sc };
+    }
+  }
+  return best;
+}
+
+/**
+ * Automatically measures a standard 450 mm plate — no user input:
+ *  1. Moving-edge map at lockout vs bottom (static gym background cancels out).
+ *  2. Full ellipse search at lockout (plate is clearest at the top of the rep).
+ *  3. Same-shape centre search at the bottom frame -> true plate travel in pixels.
+ *  4. Metric scale transfers to the bar track through bar rigidity.
+ * Vertical semi-axis = true radius even when the camera sees the plate obliquely.
+ * Returns `{ failed: true }` whenever the measurement isn't trustworthy (app then hides m/s).
+ */
+export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoints }) {
+  if (!trackPoints?.length || !(topTime > bottomTime)) return { failed: true, reason: 'no-track' };
+  const vw = video.videoWidth || 1080;
+  const vh = video.videoHeight || 1920;
+  const longSide = 480;
+  const w = vw >= vh ? longSide : Math.max(160, Math.round(longSide * vw / vh));
+  const h = vw >= vh ? Math.max(160, Math.round(longSide * vh / vw)) : longSide;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-  const sampleFPS = Math.min(24, Math.max(14, 110 / duration));
-  const frameCount = Math.max(30, Math.min(130, Math.round(duration * sampleFPS)));
+  const con = topTime - bottomTime;
+  const Ft = await grabFrameRGB(video, topTime, w, h, ctx);
+  const Fb = await grabFrameRGB(video, bottomTime, w, h, ctx);
+  const et = findPlateEllipse(buildMovingEdgeMap(Ft, Fb), {});
+  if (!et || et.coverage < 0.55) return { failed: true, reason: 'no-plate-top', debug: { et, w, h } };
 
-  const frames = [];
-  const times = [];
-  let anchorIdx = 0;
-  let bestAnchorDist = Infinity;
-
-  for (let i = 0; i < frameCount; i++) {
-    const t = (i / Math.max(1, frameCount - 1)) * Math.max(0.05, duration - 0.03);
-    await seekVideoOnce(video, t);
-    ctx.drawImage(video, 0, 0, w, h);
-    const img = ctx.getImageData(0, 0, w, h).data;
-    const gray = new Float32Array(w * h);
-    for (let p = 0, q = 0; p < img.length; p += 4, q++) {
-      gray[q] = img[p] * 0.299 + img[p + 1] * 0.587 + img[p + 2] * 0.114;
-    }
-    frames.push(gray);
-    times.push(t);
-    const dist = Math.abs(t - calibration.frameTime);
-    if (dist < bestAnchorDist) {
-      bestAnchorDist = dist;
-      anchorIdx = i;
-    }
-    if (onProgress) onProgress(((i + 1) / frameCount) * 0.72);
+  const trackTop = interpolatePoint(trackPoints, topTime).smoothY;
+  const measurements = [];
+  let debugBottom = null;
+  for (const frac of [0, 0.2, 0.4, 0.6]) {
+    const tf = bottomTime + frac * con;
+    const F = frac === 0 ? Fb : await grabFrameRGB(video, tf, w, h, ctx);
+    const dTrack = trackTop - interpolatePoint(trackPoints, tf).smoothY; // normalized, >0
+    if (!(dTrack > 0.008)) continue;
+    const dTrackPx = dTrack * h;
+    // Plate is at a different depth than the tracked point: allow 0.5×–2× of the track's travel.
+    const ef = findShapedEllipse(
+      buildMovingEdgeMap(F, Ft),
+      et.a,
+      et.b,
+      [et.cx - 0.10 * w, et.cx + 0.10 * w],
+      [et.cy + 0.5 * dTrackPx - 3, et.cy + 2.0 * dTrackPx + 3]
+    );
+    if (frac === 0) debugBottom = ef;
+    if (!ef || ef.coverage < 0.5) continue;
+    const dPlateNorm = (ef.cy - et.cy) / h;
+    if (dPlateNorm < 0.01) continue;
+    measurements.push({ frac, tf, ef, ratio: dPlateNorm / dTrack, dPlateNorm, coverage: ef.coverage });
   }
+  if (measurements.length === 0) return { failed: true, reason: 'plate-hidden', debug: { eb: debugBottom, et, w, h } };
 
-  const initCx = Math.round(calibration.centerX * (w - 1));
-  const initCy = Math.round((1.0 - calibration.centerY) * (h - 1));
-  const halfSize = Math.max(7, Math.min(22, Math.round(Math.min(calibration.normWidth * w, calibration.normHeight * h) * 0.48)));
-  const tpl = extractTemplate(frames[anchorIdx], w, h, initCx, initCy, halfSize);
-
-  const xsRaw = new Array(frameCount);
-  const ysRaw = new Array(frameCount);
-  const confs = new Array(frameCount);
-  xsRaw[anchorIdx] = calibration.centerX;
-  ysRaw[anchorIdx] = calibration.centerY;
-  confs[anchorIdx] = 1.0;
-
-  const searchRadius = Math.max(8, Math.round(Math.max(w, h) * 0.065));
-
-  let cx = initCx;
-  let cy = initCy;
-  for (let i = anchorIdx + 1; i < frameCount; i++) {
-    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius, 0.012);
-    if (match.score > 0.40) {
-      cx = match.x;
-      cy = match.y;
-    }
-    xsRaw[i] = cx / (w - 1);
-    ysRaw[i] = 1.0 - cy / (h - 1);
-    confs[i] = Math.max(0, match.score);
+  // Prefer the measurement with the largest travel (most precise); require agreement if several.
+  measurements.sort((p, q) => q.dPlateNorm - p.dPlateNorm);
+  const ratios = measurements.map((m) => m.ratio).sort((a, b) => a - b);
+  const medRatio = ratios[Math.floor(ratios.length / 2)];
+  const consistent = measurements.filter((m) => Math.abs(m.ratio - medRatio) / medRatio <= 0.22);
+  if (measurements.length >= 2 && consistent.length < 2) {
+    return { failed: true, reason: 'inconsistent', debug: { eb: measurements[0].ef, et, w, h, measurements } };
   }
-  if (onProgress) onProgress(0.86);
+  const chosen = consistent[0] || measurements[0];
+  const result = evaluatePlateScale(et, chosen, w, h, trackPoints, bottomTime, topTime);
+  if (!result) return { failed: true, reason: 'sanity', debug: { eb: chosen.ef, et, w, h, measurements } };
+  return { ...result, debug: { eb: chosen.ef, et, w, h, measurements } };
+}
 
-  cx = initCx;
-  cy = initCy;
-  for (let i = anchorIdx - 1; i >= 0; i--) {
-    const match = findBestZNCC(frames[i], w, h, tpl, halfSize, cx, cy, searchRadius, 0.012);
-    if (match.score > 0.40) {
-      cx = match.x;
-      cy = match.y;
-    }
-    xsRaw[i] = cx / (w - 1);
-    ysRaw[i] = 1.0 - cy / (h - 1);
-    confs[i] = Math.max(0, match.score);
-  }
-
-  const xsClean = median3Filter(xsRaw);
-  const ysClean = median3Filter(ysRaw);
-  const tracked = times.map((t, i) => ({
-    time: t,
-    x: xsClean[i],
-    y: ysClean[i],
-    smoothY: ysClean[i],
-    velocityNormY: 0,
-    confidence: confs[i],
-  }));
-
-  const enriched = enrichTrackPoints(tracked, sampleFPS);
-  const reps = detectReps(enriched, liftTypeId, duration);
-  const idx = primaryRepIndex(reps);
-  if (onProgress) onProgress(1.0);
-
+function evaluatePlateScale(et, m, w, h, trackPoints, bottomTime, topTime) {
+  const plateNormDiam = (2 * et.b) / h;
+  if (plateNormDiam < 0.04 || plateNormDiam > 0.40) return null;
+  const plateDiameterMeters = 0.45;
+  const metersPerNormYAtPlate = plateDiameterMeters / plateNormDiam;
+  const metersPerNormY = metersPerNormYAtPlate * m.ratio; // scale for the TRACK's units
+  const dTrackTotal = interpolatePoint(trackPoints, topTime).smoothY - interpolatePoint(trackPoints, bottomTime).smoothY;
+  const romMeters = dTrackTotal * metersPerNormY;
+  if (!(romMeters >= 0.12 && romMeters <= 0.95)) return null;
+  const mcv = romMeters / Math.max(0.05, topTime - bottomTime);
+  if (!(mcv >= 0.06 && mcv <= 2.2)) return null;
   return {
-    points: enriched,
-    detectedReps: reps,
-    selectedRepIndex: idx,
-    markers: reps[idx].markers,
-    trackingSource: 'plateTracked',
-    hasReliableBarTrack: true,
+    source: 'auto',
+    frameTime: topTime,
+    centerX: et.cx / (w - 1),
+    centerY: 1 - et.cy / (h - 1),
+    normWidth: (2 * et.a) / w,
+    normHeight: plateNormDiam,
+    plateDiameterMeters,
+    metersPerNormY,
+    romMeters,
+    confidence: Math.min(et.coverage, m.coverage),
+    ellipses: {
+      measured: { cx: m.ef.cx / w, cy: m.ef.cy / h, a: m.ef.a / w, b: m.ef.b / h, time: m.tf },
+      top: { cx: et.cx / w, cy: et.cy / h, a: et.a / w, b: et.b / h, time: topTime },
+    },
   };
 }
 

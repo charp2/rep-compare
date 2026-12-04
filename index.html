@@ -3,399 +3,194 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <title>RepCompare — Automatic Barbell Rep Alignment &amp; Speed Analysis</title>
-  <meta name="description" content="Free on-device web &amp; iPhone app to upload two lift videos, automatically align reps across 5 sync modes, track bar path, and compare speed &amp; RPE." />
+  <title>RepCompare — Two reps, side by side, with bar speed &amp; RPE</title>
+  <meta name="description" content="Upload two lift videos. RepCompare finds the rep, syncs both drives, measures bar speed from the plate, and estimates RPE — 100% on your phone." />
   <meta name="theme-color" content="#0B0D11" />
-
-  <!-- iOS Standalone PWA Meta -->
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="RepCompare" />
   <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
-
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
 </head>
 <body>
   <main class="app-shell">
-    <!-- ==================== SETUP VIEW ==================== -->
-    <section id="setupView" class="setup-view" aria-label="Upload Lift Videos">
-      <header class="brand-header">
-        <div>
-          <h1 class="brand-title">RepCompare</h1>
-          <p class="brand-sub">Upload two lift clips to automatically align reps in real time or by phase—100% on-device.</p>
-        </div>
+    <!-- ==================== SETUP ==================== -->
+    <section id="setupView" class="setup-view" aria-label="Choose two lift videos">
+      <header class="brand">
+        <h1>RepCompare</h1>
+        <p>Pick two lift videos. We find the rep, sync the drives, and read bar speed &amp; RPE.</p>
       </header>
 
-      <div id="pwaHintBanner" class="pwa-hint hidden">
-        <span><strong>Install on iPhone:</strong> tap Share <strong>⎋</strong> in Safari, then <strong>Add to Home Screen</strong> for full-screen app mode.</span>
-        <button id="dismissPwaHint" class="pwa-dismiss" aria-label="Dismiss install tip">✕</button>
+      <div class="tiles">
+        <label id="tileA" class="tile tile-a" for="fileInputA">
+          <img id="thumbA" class="tile-thumb hidden" alt="" />
+          <span class="tile-badge a">A</span>
+          <span id="tileHintA" class="tile-hint"><span class="tile-plus">+</span>Rep A</span>
+          <span id="tileStatusA" class="tile-status hidden">
+            <span id="tileStatusTextA">Reading video…</span>
+            <span class="tile-progress"><span id="tileProgressA" class="tile-progress-fill a"></span></span>
+          </span>
+          <input id="fileInputA" type="file" accept="video/*" class="visually-hidden" />
+        </label>
+
+        <label id="tileB" class="tile tile-b" for="fileInputB">
+          <img id="thumbB" class="tile-thumb hidden" alt="" />
+          <span class="tile-badge b">B</span>
+          <span id="tileHintB" class="tile-hint"><span class="tile-plus">+</span>Rep B</span>
+          <span id="tileStatusB" class="tile-status hidden">
+            <span id="tileStatusTextB">Reading video…</span>
+            <span class="tile-progress"><span id="tileProgressB" class="tile-progress-fill b"></span></span>
+          </span>
+          <input id="fileInputB" type="file" accept="video/*" class="visually-hidden" />
+        </label>
       </div>
 
-      <div>
-        <p class="section-label">Lift Type</p>
-        <div id="liftPills" class="pill-strip" role="group" aria-label="Lift type"></div>
+      <button id="resumeBtn" class="primary-btn hidden" type="button">Back to comparison</button>
+      <button id="sameVideoBtn" class="text-link hidden" type="button"></button>
+      <p id="setupError" class="setup-error hidden" role="alert"></p>
+
+      <p class="setup-foot">Everything runs on your phone. Nothing is uploaded.</p>
+
+      <div id="pwaHint" class="pwa-hint hidden">
+        <span>Tip: in Safari tap Share → <strong>Add to Home Screen</strong> for full-screen.</span>
+        <button id="dismissPwaHint" class="icon-btn small" aria-label="Dismiss">✕</button>
       </div>
-
-      <div class="clip-cards">
-        <!-- Clip A -->
-        <article id="cardA" class="clip-card">
-          <div class="clip-card-row">
-            <div class="clip-thumb-box">
-              <img id="thumbA" class="hidden" alt="Clip A thumbnail" />
-              <span id="placeholderA" aria-hidden="true" style="color:var(--cyan);font-size:1.4rem;font-weight:700;">+</span>
-              <span class="slot-badge a">A</span>
-            </div>
-            <div class="clip-card-info">
-              <h2 class="clip-card-title">
-                <span id="titleA">Rep A</span>
-                <span id="sourceTagA" class="source-tag a hidden">Auto</span>
-              </h2>
-              <p id="metaA" class="clip-meta">Choose a lift video from your Photos library</p>
-              <div id="progWrapA" class="progress-track hidden">
-                <div id="progFillA" class="progress-fill a"></div>
-              </div>
-              <div class="clip-actions">
-                <label class="upload-label a" id="uploadBtnA" for="fileInputA">Choose Video A</label>
-                <input id="fileInputA" type="file" accept="video/*" class="hidden" />
-                <button id="clearBtnA" class="icon-danger-btn hidden" aria-label="Remove Clip A">✕</button>
-              </div>
-            </div>
-          </div>
-          <div id="inputsA" class="clip-inputs hidden">
-            <input id="labelInputA" class="text-input" type="text" placeholder="Label (e.g. Week 1)" maxlength="28" />
-            <input id="loadInputA" class="text-input load-input" type="text" placeholder="Weight (140kg)" maxlength="14" />
-          </div>
-        </article>
-
-        <!-- Clip B -->
-        <article id="cardB" class="clip-card">
-          <div class="clip-card-row">
-            <div class="clip-thumb-box">
-              <img id="thumbB" class="hidden" alt="Clip B thumbnail" />
-              <span id="placeholderB" aria-hidden="true" style="color:var(--amber);font-size:1.4rem;font-weight:700;">+</span>
-              <span class="slot-badge b">B</span>
-            </div>
-            <div class="clip-card-info">
-              <h2 class="clip-card-title">
-                <span id="titleB">Rep B</span>
-                <span id="sourceTagB" class="source-tag b hidden">Auto</span>
-              </h2>
-              <p id="metaB" class="clip-meta">Choose a second video to compare</p>
-              <div id="progWrapB" class="progress-track hidden">
-                <div id="progFillB" class="progress-fill b"></div>
-              </div>
-              <div class="clip-actions">
-                <label class="upload-label b" id="uploadBtnB" for="fileInputB">Choose Video B</label>
-                <input id="fileInputB" type="file" accept="video/*" class="hidden" />
-                <button id="clearBtnB" class="icon-danger-btn hidden" aria-label="Remove Clip B">✕</button>
-              </div>
-            </div>
-          </div>
-          <div id="inputsB" class="clip-inputs hidden">
-            <input id="labelInputB" class="text-input" type="text" placeholder="Label (e.g. Week 4)" maxlength="28" />
-            <input id="loadInputB" class="text-input load-input" type="text" placeholder="Weight (140kg)" maxlength="14" />
-          </div>
-        </article>
-      </div>
-
-      <!-- Same-video multi-rep shortcut -->
-      <button id="duplicateAToBBtn" class="secondary-action-card hidden">
-        <div>
-          <strong>Compare 2 reps from Clip A</strong>
-          <span id="duplicateSubtext">Loads Clip A into Slot B so you can compare Rep 1 vs. your final rep</span>
-        </div>
-        <span style="color:var(--amber);font-weight:800;">→</span>
-      </button>
-
-      <button id="openWorkspaceBtn" class="primary-cta hidden">Open Synced Comparison</button>
     </section>
 
-    <!-- ==================== WORKSPACE VIEW ==================== -->
-    <section id="workspaceView" class="workspace-view hidden" aria-label="Synchronized Comparison Workspace">
+    <!-- ==================== COMPARE ==================== -->
+    <section id="compareView" class="compare-view hidden" aria-label="Synced comparison">
       <header class="top-bar">
-        <div class="top-left">
-          <button id="backToClipsBtn" class="chip-btn">‹ Clips</button>
-          <select id="workspaceLiftSelect" class="chip-select" aria-label="Lift type"></select>
+        <button id="newBtn" class="icon-btn" aria-label="New comparison">‹</button>
+        <div class="top-title">
+          <span id="topTitle">Drive sync</span>
+          <span id="topSub" class="top-sub">Real time</span>
         </div>
-
-        <div class="layout-segmented" role="group" aria-label="Comparison layout">
-          <button class="seg-btn active" data-layout="stacked">Stacked</button>
-          <button class="seg-btn" data-layout="sideBySide">Split</button>
-          <button class="seg-btn" data-layout="overlay">Ghost</button>
+        <div class="top-actions">
+          <button id="layoutBtn" class="icon-btn" aria-label="Change layout" title="Layout">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          </button>
+          <button id="shareBtn" class="icon-btn" aria-label="Share" title="Share">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
         </div>
-
-        <button id="openExportBtn" class="export-top-btn">Export</button>
       </header>
 
-      <!-- Dual Video Stage -->
-      <div id="videoStage" class="video-stage stacked">
-        <div id="paneA" class="video-pane pane-a">
-          <video id="videoA" playsinline webkit-playsinline muted preload="auto"></video>
-          <canvas id="pathCanvasA" class="path-canvas"></canvas>
-          <div class="pane-hud-top">
-            <div class="pane-label-pill">
-              <span class="dot-badge a">A</span>
-              <span id="hudLabelA">Rep A</span>
-            </div>
-            <span id="stopwatchA" class="stopwatch-pill mono">0.00s</span>
-          </div>
-          <button id="barLegendA" type="button" class="bar-legend-pill hidden" aria-label="Rep A bar tracker status"></button>
-          <span id="velBadgeA" class="vel-badge a mono hidden"></span>
+      <div id="stage" class="stage side">
+        <div id="paneA" class="pane">
+          <canvas id="canvasA"></canvas>
+          <span class="pane-badge a">A</span>
+          <span id="chipA" class="time-chip mono">0.00s</span>
+          <button id="repPickA" class="rep-pick hidden" type="button"></button>
         </div>
-
-        <div id="paneB" class="video-pane pane-b">
-          <video id="videoB" playsinline webkit-playsinline muted preload="auto"></video>
-          <canvas id="pathCanvasB" class="path-canvas"></canvas>
-          <div class="pane-hud-top">
-            <div class="pane-label-pill">
-              <span class="dot-badge b">B</span>
-              <span id="hudLabelB">Rep B</span>
-            </div>
-            <span id="stopwatchB" class="stopwatch-pill mono">0.00s</span>
-          </div>
-          <button id="barLegendB" type="button" class="bar-legend-pill hidden" aria-label="Rep B bar tracker status"></button>
-          <span id="velBadgeB" class="vel-badge b mono hidden"></span>
+        <div id="paneB" class="pane">
+          <canvas id="canvasB"></canvas>
+          <span class="pane-badge b">B</span>
+          <span id="chipB" class="time-chip mono">0.00s</span>
+          <button id="repPickB" class="rep-pick hidden" type="button"></button>
         </div>
       </div>
 
-      <!-- Ghost blend slider -->
-      <div id="ghostSliderRow" class="inline-slider-row hidden">
-        <span class="text-cyan">A</span>
-        <input id="ghostSlider" type="range" min="0" max="1" step="0.02" value="0.5" aria-label="Ghost overlay opacity" />
-        <span id="ghostPctLabel" class="text-amber mono">B 50%</span>
-      </div>
-
-      <!-- Alignment Modes -->
-      <div class="mode-bar">
-        <div id="alignmentPills" class="pill-strip" role="group" aria-label="Alignment modes"></div>
-        <div id="modeHint" class="mode-hint"></div>
-      </div>
-
-      <!-- Manual Offset Row -->
-      <div id="manualOffsetRow" class="inline-slider-row hidden">
-        <span class="text-amber">Offset B</span>
-        <button id="manualMinusFrame" class="mini-nudge mono">−1f</button>
-        <input id="manualOffsetSlider" type="range" min="-2.5" max="2.5" step="0.01" value="0" aria-label="Manual offset Clip B" />
-        <button id="manualPlusFrame" class="mini-nudge mono">+1f</button>
-        <span id="manualOffsetValue" class="mono" style="min-width:46px;text-align:right;">+0.00s</span>
-      </div>
-
-      <!-- Timeline Scrubber -->
-      <div class="scrubber-section">
-        <div class="scrubber-meta">
-          <button id="anchorJumpBtn" class="anchor-jump-btn mono" title="Jump to alignment anchor">◎ +0.00s</button>
-          <button id="deltaPillBtn" class="delta-pill-btn mono">A 0.00s · B 0.00s</button>
+      <!-- Speed & RPE — always visible -->
+      <button id="statsRow" class="stats-row" type="button" aria-label="Open speed and RPE details">
+        <div class="stat stat-a">
+          <span class="stat-label"><span class="dot a"></span>Rep A</span>
+          <span class="stat-rpe"><span class="stat-rpe-pre">RPE</span><strong id="rpeA" class="mono">—</strong></span>
+          <span id="speedA" class="stat-speed mono">—</span>
         </div>
-        <div id="scrubberTrack" class="scrubber-track-wrap" role="slider" aria-label="Synchronized timeline">
-          <div class="scrubber-rail">
-            <div id="scrubberFill" class="scrubber-fill"></div>
-          </div>
-          <div id="scrubberAnchorTick" class="scrubber-anchor-tick"></div>
-          <div id="scrubberThumb" class="scrubber-thumb"></div>
+        <div class="stat-delta">
+          <strong id="deltaMain" class="mono">—</strong>
+          <span id="deltaSub">—</span>
         </div>
+        <div class="stat stat-b">
+          <span class="stat-label"><span class="dot b"></span>Rep B</span>
+          <span class="stat-rpe"><span class="stat-rpe-pre">RPE</span><strong id="rpeB" class="mono">—</strong></span>
+          <span id="speedB" class="stat-speed mono">—</span>
+        </div>
+      </button>
+
+      <div class="scrubber">
+        <div id="scrubTrack" class="scrub-track" role="slider" aria-label="Timeline">
+          <div class="scrub-rail"><div id="scrubFill" class="scrub-fill"></div></div>
+          <div id="scrubTick" class="scrub-tick"></div>
+          <div id="scrubThumb" class="scrub-thumb"></div>
+        </div>
+        <span id="clockLabel" class="clock mono">+0.00s</span>
       </div>
 
-      <!-- Transport Controls -->
-      <div class="transport-row">
-        <button id="speedBtn" class="ctrl-btn mono">1×</button>
-
-        <div class="transport-center">
-          <button id="stepBackBtn" class="ctrl-btn mono" aria-label="Step back one frame">−1f</button>
-          <button id="playPauseBtn" class="play-btn" aria-label="Play or pause">▶</button>
-          <button id="stepFwdBtn" class="ctrl-btn mono" aria-label="Step forward one frame">+1f</button>
-        </div>
-
-        <button id="loopBtn" class="ctrl-btn active" aria-label="Toggle loop">Loop</button>
+      <div class="controls">
+        <button id="speedBtn" class="ctrl mono" type="button" aria-label="Playback speed">½×</button>
+        <button id="stepBack" class="ctrl" type="button" aria-label="Previous frame">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 6 9 12l6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="playBtn" class="play" type="button" aria-label="Play or pause"></button>
+        <button id="stepFwd" class="ctrl" type="button" aria-label="Next frame">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="pathBtn" class="ctrl active" type="button" aria-label="Toggle bar path" title="Bar path">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 20c-1.5-3-1.5-6 0-8s1.5-5 0-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/></svg>
+        </button>
       </div>
 
-      <!-- Bottom Tool Dock -->
-      <nav class="dock-row" aria-label="Analysis tools">
-        <button id="dockMarkersBtn" class="dock-btn"><span>Markers</span></button>
-        <button id="dockPlateBtn" class="dock-btn"><span>Plate 450</span></button>
-        <button id="dockMetricsBtn" class="dock-btn"><span>Speed &amp; RPE</span></button>
-        <button id="dockPathBtn" class="dock-btn active"><span>Bar Path</span></button>
-      </nav>
+      <div id="modeBar" class="segmented" role="tablist" aria-label="Sync"></div>
     </section>
   </main>
 
-  <!-- ==================== MARKERS SHEET ==================== -->
-  <div id="markersSheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Alignment Markers">
+  <!-- ==================== INSIGHTS ==================== -->
+  <div id="insightsSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Speed and RPE">
     <div class="sheet-panel">
-      <div class="sheet-header">
-        <h2>Alignment Markers</h2>
-        <button class="sheet-done-btn" data-close-sheet="markersSheet">Done</button>
+      <div class="sheet-grab"></div>
+      <div class="sheet-head">
+        <h2 id="insightHeadline">—</h2>
+        <button class="sheet-done" data-close="insightsSheet">Done</button>
+      </div>
+      <p id="insightNote" class="sheet-note"></p>
+
+      <div class="chart-wrap">
+        <div class="chart-head">
+          <span id="chartTitle">Bar speed through the drive</span>
+          <span class="legend"><span class="dot a"></span>A <span class="dot b"></span>B</span>
+        </div>
+        <canvas id="chart" class="chart"></canvas>
       </div>
 
-      <div class="slot-switch">
-        <button id="markerSlotA" class="active-a">Clip A</button>
-        <button id="markerSlotB">Clip B</button>
-      </div>
-
-      <div id="detectedRepsRow" class="pill-strip hidden"></div>
-
-      <div class="preview-stage">
-        <canvas id="markerPreviewCanvas"></canvas>
-      </div>
-
-      <div class="marker-tabs">
-        <button class="marker-tab" data-marker="repStart">
-          <span>Rep Start</span>
-          <strong id="markerValStart" class="mono">0.00s</strong>
-        </button>
-        <button class="marker-tab active" data-marker="concentricOnset">
-          <span id="markerOnsetTitle">Bottom</span>
-          <strong id="markerValOnset" class="mono">0.00s</strong>
-        </button>
-        <button class="marker-tab" data-marker="lockout">
-          <span>Lockout</span>
-          <strong id="markerValLockout" class="mono">0.00s</strong>
-        </button>
-      </div>
-
-      <input id="markerSlider" type="range" min="0" max="1" step="0.005" value="0" style="width:100%;accent-color:var(--cyan);" />
-
-      <div class="nudge-grid">
-        <button class="nudge-btn mono" data-nudge="-5">−5f</button>
-        <button class="nudge-btn mono" data-nudge="-1">−1f</button>
-        <button class="nudge-btn mono" data-nudge="1">+1f</button>
-        <button class="nudge-btn mono" data-nudge="5">+5f</button>
-      </div>
-
-      <button id="markerResetAutoBtn" class="demo-btn">Reset to Auto-Detected Markers</button>
-    </div>
-  </div>
-
-  <!-- ==================== 450MM PLATE CALIBRATION SHEET ==================== -->
-  <div id="plateSheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="450mm Plate Calibration">
-    <div class="sheet-panel">
-      <div class="sheet-header">
-        <h2>450mm Plate Calibration</h2>
-        <button class="sheet-done-btn" data-close-sheet="plateSheet">Done</button>
-      </div>
-
-      <div class="slot-switch">
-        <button id="plateSlotA" class="active-a">Clip A</button>
-        <button id="plateSlotB">Clip B</button>
-      </div>
-
-      <p class="clip-meta" style="margin:0;">Drag the dashed circle onto the outer rim of the barbell plate, adjust size, then tap Track Plate.</p>
-
-      <div id="platePreviewStage" class="preview-stage">
-        <canvas id="plateCanvas"></canvas>
-      </div>
-
-      <div class="inline-slider-row">
-        <span style="min-width:62px;color:var(--text-muted);">Ring Size</span>
-        <input id="plateRadiusSlider" type="range" min="0.04" max="0.36" step="0.005" value="0.13" />
-      </div>
-
-      <div class="inline-slider-row">
-        <span style="min-width:62px;color:var(--text-muted);">Frame</span>
-        <input id="plateFrameSlider" type="range" min="0" max="1" step="0.02" value="0" />
-        <span id="plateFrameTimeLabel" class="mono" style="min-width:44px;text-align:right;">0.00s</span>
-      </div>
-
-      <div class="pill-strip" id="plateDiameterPills">
-        <button class="pill-btn active" data-mm="450">450mm Std</button>
-        <button class="pill-btn" data-mm="400">400mm</button>
-        <button class="pill-btn" data-mm="350">350mm</button>
-      </div>
-
-      <div id="plateProgressWrap" class="progress-track hidden">
-        <div id="plateProgressFill" class="progress-fill a"></div>
-      </div>
-
-      <button id="runPlateTrackBtn" class="primary-cta">Track Barbell Plate</button>
-    </div>
-  </div>
-
-  <!-- ==================== SPEED & RPE METRICS SHEET ==================== -->
-  <div id="metricsSheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Speed and RPE Analysis">
-    <div class="sheet-panel">
-      <div class="sheet-header">
-        <h2>Speed &amp; RPE Analysis</h2>
-        <button class="sheet-done-btn" data-close-sheet="metricsSheet">Done</button>
-      </div>
-
-      <div class="metrics-summary-box">
-        <p class="section-label" style="margin:0;">Comparison Summary</p>
-        <h3 id="metricsHeadline">—</h3>
-        <p id="metricsSubnote" class="clip-meta" style="margin:6px 0 0;"></p>
-      </div>
-
-      <div>
-        <p id="velocityChartTitle" class="section-label">Concentric Velocity (Aligned at t = 0)</p>
-        <canvas id="velocityChartCanvas" class="chart-canvas"></canvas>
-      </div>
-
-      <table class="metrics-table">
-        <thead>
-          <tr>
-            <th>Metric</th>
-            <th id="thClipA" class="text-cyan">Rep A</th>
-            <th id="thClipB" class="text-amber">Rep B</th>
-            <th>Δ</th>
-          </tr>
-        </thead>
-        <tbody id="metricsTableBody" class="mono"></tbody>
+      <table class="metrics">
+        <thead><tr><th></th><th class="a">A</th><th class="b">B</th></tr></thead>
+        <tbody id="metricsBody" class="mono"></tbody>
       </table>
 
-      <div>
-        <p class="section-label">Estimated RPE &amp; ΔRPE</p>
-        <div class="rpe-cards">
-          <div class="rpe-card">
-            <span>Clip A</span>
-            <strong id="rpeValA" class="mono text-cyan">—</strong>
-          </div>
-          <div class="rpe-card">
-            <span>Clip B</span>
-            <strong id="rpeValB" class="mono text-amber">—</strong>
-          </div>
-          <div class="rpe-card">
-            <span>Δ RPE</span>
-            <strong id="rpeValDelta" class="mono">—</strong>
-          </div>
+      <div class="calibrate">
+        <div class="calibrate-head">
+          <span>Know Rep A's actual RPE?</span>
+          <label class="switch"><input id="anchorToggle" type="checkbox" /><span></span></label>
         </div>
-      </div>
-
-      <label class="toggle-row">
-        <span>Anchor Clip A's Known RPE</span>
-        <input id="anchorRpeToggle" type="checkbox" />
-      </label>
-
-      <div id="anchorRpeRow" class="inline-slider-row hidden">
-        <span class="text-cyan">Clip A RPE</span>
-        <input id="anchorRpeSlider" type="range" min="5.0" max="10.0" step="0.5" value="7.5" />
-        <span id="anchorRpeValue" class="mono" style="min-width:34px;text-align:right;">7.5</span>
+        <div id="anchorRow" class="anchor-row hidden">
+          <input id="anchorSlider" type="range" min="5" max="10" step="0.5" value="8" aria-label="Rep A RPE" />
+          <strong id="anchorValue" class="mono">8.0</strong>
+        </div>
+        <p class="sheet-note small">We keep the measured speed difference and shift both estimates to match.</p>
       </div>
     </div>
   </div>
 
-  <!-- ==================== EXPORT SHEET ==================== -->
-  <div id="exportSheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Export Comparison">
+  <!-- ==================== SHARE ==================== -->
+  <div id="shareSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Share">
     <div class="sheet-panel">
-      <div class="sheet-header">
-        <h2>Export Comparison</h2>
-        <button class="sheet-done-btn" data-close-sheet="exportSheet">Done</button>
+      <div class="sheet-grab"></div>
+      <div class="sheet-head">
+        <h2>Share comparison</h2>
+        <button class="sheet-done" data-close="shareSheet">Done</button>
       </div>
-
-      <p class="clip-meta" style="margin:0;">Renders your synced comparison with live stopwatches, bar path, and speed summary on-device.</p>
-
-      <div id="exportProgressWrap" class="progress-track hidden">
-        <div id="exportProgressFill" class="progress-fill a"></div>
-      </div>
-      <p id="exportStatusText" class="clip-meta mono hidden" style="margin:0;"></p>
-
-      <button id="exportVideoBtn" class="primary-cta">Render Synced Video</button>
-      <button id="exportSnapshotBtn" class="demo-btn">Save Current Frame Snapshot (PNG)</button>
-      <button id="shareExportedBtn" class="primary-cta hidden">Share / Save to iPhone Photos</button>
+      <div id="exportProgress" class="progress hidden"><span id="exportProgressFill"></span></div>
+      <p id="exportStatus" class="sheet-note hidden"></p>
+      <button id="exportVideoBtn" class="primary-btn" type="button">Save synced video</button>
+      <button id="exportImageBtn" class="secondary-btn" type="button">Save this frame</button>
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=4"></script>
 </body>
 </html>
