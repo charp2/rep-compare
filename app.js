@@ -8,7 +8,7 @@ import {
   analyzeVideoAuto,
   autoCalibratePlate,
   seekVideoOnce,
-} from './engine.js?v=5';
+} from './engine.js?v=6';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -16,7 +16,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=5';
+} from './player.js?v=6';
 
 // MARK: - State
 
