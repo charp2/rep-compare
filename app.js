@@ -9,7 +9,9 @@ import {
   autoCalibratePlate,
   seekVideoOnce,
   estimateOneRepMax,
-} from './engine.js?v=9';
+  orientedSize,
+  drawVideoOriented,
+} from './engine.js?v=10';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -17,7 +19,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=9';
+} from './player.js?v=10';
 import {
   getApiKey,
   setApiKey,
@@ -25,26 +27,21 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=9';
+} from './load.js?v=10';
 
 // MARK: - State
 
 const COLOR = { a: '#38BDF8', b: '#F59E0B' };
 const SPEEDS = [0.5, 1, 0.25];
 const SPEED_LABEL = { 0.5: '½×', 1: '1×', 0.25: '¼×' };
-const LAYOUTS = ['side', 'stack', 'ghost'];
-const MODE_TITLE = {
-  concentricOnset: ['Drive sync', 'Real time · best for RPE'],
-  repStart: ['Start sync', 'Real time · tempo'],
-  lockout: ['Lockout sync', 'Real time · who drove first'],
-  phaseNormalized: ['Phase sync', 'Time-warped · form & path'],
-};
+const PANE_GAP = 4; // css px between the two videos
 
 const state = {
   clipA: null,
   clipB: null,
   mode: 'concentricOnset',
-  layout: 'side',
+  layout: 'split', // 'split' (auto side-by-side / stacked) or 'ghost' (overlay)
+  panes: null,
   showPath: true,
   anchorRPE: null,
   preAnchorOffset: undefined,
@@ -176,54 +173,63 @@ function ingest(slot, opts) {
   // Clips are processed one at a time: analysis is single-threaded JS anyway, and decoding two
   // videos at once makes frame grabs less reliable on some devices.
   const token = ++state.jobs[slot];
-  $('setupError').classList.add('hidden');
-  const old = getClip(slot);
-  setClip(slot, null);
-  if (old) disposeClip(old);
-  updateSameVideoButton();
-  setTileStatus(slot, 'Waiting…', 0.03);
+  if (!opts.background) {
+    $('setupError').classList.add('hidden');
+    const old = getClip(slot);
+    setClip(slot, null);
+    if (old) disposeClip(old);
+    updateSameVideoButton();
+    setTileStatus(slot, 'Waiting…', 0.03);
+  } else {
+    setPaneBusy(slot, opts.busyText || 'Turning upright…');
+  }
   const run = workQueue.then(() => (token === state.jobs[slot] ? ingestNow(slot, opts, token) : null));
   workQueue = run.catch(() => {});
   return run;
 }
 
-async function ingestNow(slot, { file = null, fromClip = null, repIndex = null }, token) {
-
+async function ingestNow(slot, opts, token) {
+  const { file = null, fromClip = null, repIndex = null, rotation = null, rotationSource = 'auto', presetLoad = null, background = false } = opts;
+  const status = (text, frac) => { if (!background && token === state.jobs[slot]) setTileStatus(slot, text, frac); };
   try {
     let clip;
     const tStart = performance.now();
     const timings = {};
     const video = createHelperVideo();
     if (fromClip) {
-      setTileStatus(slot, 'Preparing rep…', 0.05);
+      status('Preparing rep…', 0.05);
       await loadVideo(video, fromClip.objectUrl);
       clip = {
         ...fromClip,
         slot,
         cache: null,
         ownsUrl: false,
+        view: null,
         points: fromClip.points.map((p) => ({ ...p })),
         detectedReps: fromClip.detectedReps.map((r) => ({ ...r, markers: { ...r.markers } })),
       };
       clip.selectedRepIndex = repIndex ?? clip.selectedRepIndex;
       clip.markers = { ...clip.detectedReps[clip.selectedRepIndex].markers };
     } else {
-      setTileStatus(slot, 'Reading video…', 0.03);
+      status('Reading video…', 0.03);
       const objectUrl = URL.createObjectURL(file);
       await loadVideo(video, objectUrl);
-      if (token !== state.jobs[slot]) return;
-      const analysis = await analyzeVideoAuto(video, (f) => {
-        if (token === state.jobs[slot]) setTileStatus(slot, 'Finding the rep…', 0.03 + f * 0.55);
-      });
-      if (token !== state.jobs[slot]) return;
+      if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+      const analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.55), { rotation });
+      if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
       const idx = analysis.selectedRepIndex;
+      const [ow, oh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, analysis.rotation);
       clip = {
         slot,
+        file,
         objectUrl,
         ownsUrl: true,
         duration: Math.max(0.2, video.duration || 1),
-        videoWidth: video.videoWidth || 1080,
-        videoHeight: video.videoHeight || 1920,
+        rotation: analysis.rotation,
+        rotationSource: rotation != null ? rotationSource : 'auto',
+        orientation: analysis.orientation,
+        videoWidth: ow, // upright size
+        videoHeight: oh,
         motionPattern: analysis.motionPattern,
         points: analysis.points,
         hasReliableBarTrack: analysis.hasReliableBarTrack,
@@ -236,13 +242,14 @@ async function ingestNow(slot, { file = null, fromClip = null, repIndex = null }
       };
 
       timings.analyze = Math.round(performance.now() - tStart);
-      setTileStatus(slot, 'Measuring bar speed…', 0.6);
+      status('Measuring bar speed…', 0.6);
       const cal = await autoCalibratePlate(video, {
         bottomTime: clip.markers.concentricOnset,
         topTime: clip.markers.lockout,
         trackPoints: clip.points,
+        rotation: clip.rotation,
       });
-      if (token !== state.jobs[slot]) return;
+      if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
       if (cal && !cal.failed) {
         const { debug, ...clean } = cal;
         clip.plateCalibration = clean;
@@ -250,60 +257,95 @@ async function ingestNow(slot, { file = null, fromClip = null, repIndex = null }
       clip.plateFailReason = cal?.failed ? cal.reason : null;
       console.info(`[RepCompare] Clip ${slot.toUpperCase()}`, JSON.stringify({
         pattern: clip.motionPattern,
+        rotation: clip.rotation,
+        orientation: clip.orientation,
+        roi: clip.detectedReps[idx].roi,
         markers: clip.markers,
         barTrack: clip.hasReliableBarTrack,
         plate: clip.plateCalibration ? { romMeters: clip.plateCalibration.romMeters, metersPerNormY: clip.plateCalibration.metersPerNormY } : `none (${cal?.reason})`,
-        plateDebug: cal?.debug?.measurements?.map((x) => [x.frac, +x.ratio.toFixed(3), +x.coverage.toFixed(2)]),
       }));
     }
 
     await seekVideoOnce(video, clip.markers.concentricOnset);
-    clip.thumbnailUrl = captureThumb(video);
+    clip.thumbnailUrl = captureThumb(video, clip.rotation);
     if (!fromClip) {
-      // Two stills for reading the plates: drive start and lockout (plates in clear view at both).
+      // Two upright stills for reading the plates: drive start and lockout.
       try {
-        const frames = [grabJpegBase64(video)];
+        const frames = [grabJpegBase64(video, clip.rotation)];
         await seekVideoOnce(video, clip.markers.lockout);
-        frames.push(grabJpegBase64(video));
+        frames.push(grabJpegBase64(video, clip.rotation));
         clip.loadFrames = frames;
       } catch { clip.loadFrames = null; }
     }
 
     timings.plate = Math.round(performance.now() - tStart);
-    setTileStatus(slot, 'Preparing playback…', 0.66);
+    status('Preparing playback…', 0.66);
     const [w0, w1] = repWindow(clip);
     clip.cache = await decodeFrameWindow(video, w0, w1, {
       fps: 30,
-      onProgress: (f) => { if (token === state.jobs[slot]) setTileStatus(slot, null, 0.66 + f * 0.34); },
+      rotation: clip.rotation,
+      onProgress: (f) => status(null, 0.66 + f * 0.34),
     });
     // Free the decoder — playback never needs the <video> again.
     video.removeAttribute('src');
     video.load();
-    if (token !== state.jobs[slot]) { releaseFrameWindow(clip.cache); return; }
+    if (token !== state.jobs[slot]) {
+      releaseFrameWindow(clip.cache);
+      if (!fromClip) URL.revokeObjectURL(clip.objectUrl);
+      return;
+    }
 
     timings.total = Math.round(performance.now() - tStart);
     clip.timings = timings;
+    const old = background ? getClip(slot) : null;
     setClip(slot, clip);
-    if (fromClip) shareLoad(clip, fromClip);
+    if (old && old !== clip) disposeClip(old);
+    if (presetLoad) { clip.load = { ...presetLoad }; clip.orientChecked = true; }
+    else if (fromClip) shareLoad(clip, fromClip);
     else startLoadRead(clip);
+    setPaneBusy(slot, null);
+    if (background && !$('compareView').classList.contains('hidden')) {
+      refreshCompare();
+      return;
+    }
     setTileDone(slot, clip);
     updateSameVideoButton();
     if (state.clipA && state.clipB) enterCompare();
   } catch (err) {
     console.error(err);
     if (token !== state.jobs[slot]) return;
+    setPaneBusy(slot, null);
+    if (background) return; // keep showing the previous version
     setTileDone(slot, null);
     $('setupError').textContent = err?.message || 'Could not read this video.';
     $('setupError').classList.remove('hidden');
   }
 }
 
-function captureThumb(video) {
+/**
+ * Re-read a clip with a different rotation, in the background: the current version keeps
+ * playing until the upright one is ready. Two reps from one video are turned together.
+ */
+async function reorient(slot, rotation, { source = 'manual', presetLoad = null } = {}) {
+  let clip = getClip(slot);
+  if (!clip) return;
+  const pair = sameVideo();
+  if (pair && slot === 'b') { slot = 'a'; clip = state.clipA; }
+  if (!clip.file) return;
+  const keepRep = pair ? state.clipB.selectedRepIndex : null;
+  await ingest(slot, { file: clip.file, rotation: ((rotation % 360) + 360) % 360, rotationSource: source, presetLoad, background: true });
+  if (pair && state.clipA && state.clipA !== clip) {
+    await ingest('b', { fromClip: state.clipA, repIndex: keepRep, background: true });
+  }
+}
+
+function captureThumb(video, rotation = 0) {
+  const [vw, vh] = orientedSize(video.videoWidth || 270, video.videoHeight || 480, rotation);
   const c = document.createElement('canvas');
-  const s = Math.min(1, 360 / Math.max(1, video.videoWidth || 360));
-  c.width = Math.max(60, Math.round((video.videoWidth || 270) * s));
-  c.height = Math.max(60, Math.round((video.videoHeight || 480) * s));
-  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  const s = Math.min(1, 360 / Math.max(1, vw));
+  c.width = Math.max(60, Math.round(vw * s));
+  c.height = Math.max(60, Math.round(vh * s));
+  drawVideoOriented(c.getContext('2d'), video, rotation, c.width, c.height);
   return c.toDataURL('image/jpeg', 0.8);
 }
 
@@ -329,7 +371,15 @@ function startLoadRead(clip, { force = false } = {}) {
     .then((r) => {
       if (clip.loadReq !== req) return;
       clip.load = { status: 'done', source: 'ai', kg: r.kg, unit: r.unit, confidence: r.confidence, summary: r.summary, model: r.model };
-      console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify(clip.load));
+      console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, rotationToUpright: r.rotationToUpright }));
+      // Safety net: Gemini saw the frames still sideways/upside down → turn the clip and re-read
+      // it (keeping this load reading, so no second request). Never overrides a manual turn.
+      if (r.rotationToUpright && clip.rotationSource !== 'manual' && !clip.orientChecked && getClip(clip.slot) === clip) {
+        clip.orientChecked = true;
+        reorient(clip.slot, (clip.rotation || 0) + r.rotationToUpright, { source: 'ai', presetLoad: clip.load });
+      } else {
+        clip.orientChecked = true;
+      }
     })
     .catch((err) => {
       if (clip.loadReq !== req) return;
@@ -417,19 +467,34 @@ async function compareRepsWithinA() {
 function enterCompare() {
   $('setupView').classList.add('hidden');
   $('compareView').classList.remove('hidden');
-  const portrait = state.clipA.videoHeight > state.clipA.videoWidth && state.clipB.videoHeight > state.clipB.videoWidth;
-  setLayout(portrait ? 'side' : 'stack');
+  state.layout = 'split';
   state.mode = 'concentricOnset';
   state.anchorRPE = null;
   state.preAnchorOffset = undefined;
   $('anchorToggle').checked = false;
   $('anchorRow').classList.add('hidden');
   renderModeBar();
+  updateLayoutButton();
+  applyLayout();
   rebuildTimeline();
   updateRepPickers();
   updateStats();
+  updateRotateButtons();
   clock.seek(0);
   clock.play(); // canvas playback: no autoplay restrictions, starts instantly
+}
+
+/** A clip was re-read in the background (e.g. turned upright): swap it in without leaving. */
+function refreshCompare() {
+  if (!state.clipA || !state.clipB || $('compareView').classList.contains('hidden')) return;
+  applyLayout();
+  rebuildTimeline();
+  updateRepPickers();
+  updateStats();
+  updateRotateButtons();
+  refreshInsights();
+  clock.seek(0);
+  clock.play();
 }
 
 function leaveCompare() {
@@ -444,12 +509,16 @@ function leaveCompare() {
 function initCompare() {
   $('newBtn').addEventListener('click', leaveCompare);
   $('layoutBtn').addEventListener('click', () => {
-    setLayout(LAYOUTS[(LAYOUTS.indexOf(state.layout) + 1) % LAYOUTS.length]);
+    state.layout = state.layout === 'ghost' ? 'split' : 'ghost';
+    updateLayoutButton();
+    applyLayout();
   });
+  $('rotA').addEventListener('click', (e) => { e.stopPropagation(); rotateTap('a'); });
+  $('rotB').addEventListener('click', (e) => { e.stopPropagation(); rotateTap('b'); });
   $('shareBtn').addEventListener('click', () => { clock.pause(); openSheet('shareSheet'); resetExportUI(); });
   $('statsRow').addEventListener('click', () => { openSheet('insightsSheet'); refreshInsights(); });
   $('stage').addEventListener('click', (e) => {
-    if (e.target.closest('.rep-pick')) return;
+    if (e.target.closest('.rep-pick, .pane-rot')) return;
     clock.toggle();
   });
   $('playBtn').addEventListener('click', () => clock.toggle());
@@ -541,15 +610,132 @@ function initCompare() {
   $('exportVideoBtn').addEventListener('click', onExportVideoClick);
   $('exportImageBtn').addEventListener('click', exportImage);
 
-  window.addEventListener('resize', () => render(clock.time, clock.playing));
+  let resizeRaf = 0;
+  const onResize = () => {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => applyLayout());
+  };
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
   document.addEventListener('visibilitychange', () => { if (document.hidden) clock.pause(); });
 }
 
-function setLayout(layout) {
-  state.layout = layout;
-  $('stage').className = `stage ${layout}`;
-  $('paneB').classList.toggle('hidden', layout === 'ghost');
+// MARK: - Layout: give the two lifters as many pixels as possible
+
+/** The part of the (upright) frame that must stay visible: lifter, bar and plates. */
+function roiFor(clip) {
+  return clip?.detectedReps?.[clip.selectedRepIndex]?.roi || null;
+}
+
+/** Width ÷ height of a clip's region of interest, in real pixels. */
+function roiAspect(clip) {
+  const r = roiFor(clip) || { x0: 0, y0: 0, x1: 1, y1: 1 };
+  const w = (r.x1 - r.x0) * (clip?.videoWidth || 9);
+  const h = (r.y1 - r.y0) * (clip?.videoHeight || 16);
+  return Math.max(0.2, Math.min(5, w / Math.max(1e-6, h)));
+}
+
+/** Pixel area the region of interest gets when fitted into a w×h pane. */
+function shownArea(w, h, aspect) {
+  const sw = Math.min(w, h * aspect);
+  return sw * (sw / aspect);
+}
+
+/**
+ * Pick side-by-side or stacked (whichever shows both lifters bigger) and size each pane to its
+ * clip's shape, so neither video wastes space on black bars.
+ */
+function computePanes(W, H, layout, gap = PANE_GAP) {
+  const aA = roiAspect(state.clipA);
+  const aB = roiAspect(state.clipB);
+  if (layout === 'ghost') {
+    const full = { x: 0, y: 0, w: W, h: H };
+    return { kind: 'ghost', a: full, b: full };
+  }
+  const clampF = (f) => Math.max(0.3, Math.min(0.7, f));
+  // Side by side: full height, widths in proportion to each clip's shape.
+  const sw = Math.max(1, W - gap);
+  const fA = clampF(aA / (aA + aB));
+  const side = {
+    kind: 'side',
+    a: { x: 0, y: 0, w: sw * fA, h: H },
+    b: { x: sw * fA + gap, y: 0, w: sw * (1 - fA), h: H },
+  };
+  // Stacked: full width, heights in proportion to each clip's height-for-width.
+  const sh = Math.max(1, H - gap);
+  const gA = clampF((1 / aA) / (1 / aA + 1 / aB));
+  const stack = {
+    kind: 'stack',
+    a: { x: 0, y: 0, w: W, h: sh * gA },
+    b: { x: 0, y: sh * gA + gap, w: W, h: sh * (1 - gA) },
+  };
+  const score = (p) => {
+    const A = shownArea(p.a.w, p.a.h, aA);
+    const B = shownArea(p.b.w, p.b.h, aB);
+    return A + B - 0.5 * Math.abs(A - B); // big, and fair to both reps
+  };
+  return score(side) * 1.05 >= score(stack) ? side : stack;
+}
+
+function applyLayout() {
+  if (!state.clipA || !state.clipB) return;
+  const stage = $('stage');
+  const W = stage.clientWidth;
+  const H = stage.clientHeight;
+  if (!W || !H) return;
+  const panes = computePanes(W, H, state.layout);
+  state.panes = panes;
+  const place = (el, r) => {
+    el.style.left = `${Math.round(r.x)}px`;
+    el.style.top = `${Math.round(r.y)}px`;
+    el.style.width = `${Math.round(r.w)}px`;
+    el.style.height = `${Math.round(r.h)}px`;
+  };
+  place($('paneA'), panes.a);
+  place($('paneB'), panes.b);
+  $('paneB').classList.toggle('hidden', panes.kind === 'ghost');
+  stage.dataset.layout = panes.kind;
   render(clock.time, clock.playing);
+}
+
+function updateLayoutButton() {
+  const ghost = state.layout === 'ghost';
+  $('layoutBtn').classList.toggle('active', ghost);
+  $('layoutBtn').setAttribute('aria-label', ghost ? 'Show reps separately' : 'Overlay reps');
+}
+
+// MARK: - Orientation fixes
+
+function rotateButtonWanted(clip) {
+  if (!clip) return false;
+  const o = clip.orientation || {};
+  return clip.rotationSource !== 'auto' || Boolean(o.sideways) || (o.confidence ?? 1) < 0.7 || clip.rotation !== 0;
+}
+
+function updateRotateButtons() {
+  const same = sameVideo();
+  ['a', 'b'].forEach((slot) => {
+    const clip = getClip(slot);
+    // Two reps from one video turn together: one button is enough.
+    const show = rotateButtonWanted(clip) && !(same && slot === 'b');
+    $(`rot${slot.toUpperCase()}`).classList.toggle('hidden', !show);
+  });
+}
+
+function rotateTap(slot) {
+  const clip = getClip(slot);
+  if (!clip || !$(`paneBusy${slot.toUpperCase()}`).classList.contains('hidden')) return;
+  // An auto-turned clip that is still wrong is almost always upside down → flip it; otherwise
+  // step a quarter turn at a time.
+  const step = clip.rotationSource === 'auto' && clip.orientation?.sideways ? 180 : 90;
+  reorient(slot, clip.rotation + step, { source: 'manual' });
+}
+
+function setPaneBusy(slot, text) {
+  const el = $(`paneBusy${slot.toUpperCase()}`);
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('hidden', !text);
 }
 
 function renderModeBar() {
@@ -572,9 +758,6 @@ function renderModeBar() {
     });
     bar.appendChild(b);
   });
-  const [title, sub] = MODE_TITLE[state.mode];
-  $('topTitle').textContent = title;
-  $('topSub').textContent = sub;
 }
 
 function rebuildTimeline() {
@@ -612,22 +795,23 @@ function render(t, playing) {
   ctxA.fillStyle = '#000';
   ctxA.fillRect(0, 0, cA.width, cA.height);
   const full = { x: 0, y: 0, w: cA.width, h: cA.height };
-  const fitA = drawClipFrame(ctxA, state.clipA.cache, s.timeA, full, 1, viewFor(state.clipA));
-  if (state.layout === 'ghost') {
-    const fitB = drawClipFrame(ctxA, state.clipB.cache, s.timeB, full, 0.5, viewFor(state.clipB));
+  const fitA = drawClipFrame(ctxA, state.clipA.cache, s.timeA, full, 1, roiFor(state.clipA));
+  if (state.panes?.kind === 'ghost') {
+    const fitB = drawClipFrame(ctxA, state.clipB.cache, s.timeB, full, 0.5, roiFor(state.clipB));
     if (state.showPath) {
-      drawBarPath(ctxA, state.clipA, s.timeA, fitA, COLOR.a, dprA);
-      drawBarPath(ctxA, state.clipB, s.timeB, fitB, COLOR.b, dprA);
+      drawBarPath(ctxA, state.clipA, s.timeA, fitA, COLOR.a, dprA, full);
+      drawBarPath(ctxA, state.clipB, s.timeB, fitB, COLOR.b, dprA, full);
     }
   } else {
-    if (state.showPath) drawBarPath(ctxA, state.clipA, s.timeA, fitA, COLOR.a, dprA);
+    if (state.showPath) drawBarPath(ctxA, state.clipA, s.timeA, fitA, COLOR.a, dprA, full);
     const cB = $('canvasB');
     const dprB = sizeCanvas(cB);
     const ctxB = cB.getContext('2d');
     ctxB.fillStyle = '#000';
     ctxB.fillRect(0, 0, cB.width, cB.height);
-    const fitB = drawClipFrame(ctxB, state.clipB.cache, s.timeB, { x: 0, y: 0, w: cB.width, h: cB.height }, 1, viewFor(state.clipB));
-    if (state.showPath) drawBarPath(ctxB, state.clipB, s.timeB, fitB, COLOR.b, dprB);
+    const fullB = { x: 0, y: 0, w: cB.width, h: cB.height };
+    const fitB = drawClipFrame(ctxB, state.clipB.cache, s.timeB, fullB, 1, roiFor(state.clipB));
+    if (state.showPath) drawBarPath(ctxB, state.clipB, s.timeB, fitB, COLOR.b, dprB, fullB);
   }
 
   setChip($('chipA'), s.relToOnsetA, s.concentricElapsedA, s.isAFinished, 'a');
@@ -652,27 +836,6 @@ function setChip(el, rel, elapsed, finished, slot) {
     el.textContent = `${Math.min(-0.01, rel).toFixed(2)}s`;
     el.className = 'time-chip mono pre';
   }
-}
-
-/** Framing focus: where the bar travels during the rep (falls back to frame centre). */
-function viewFor(clip) {
-  if (!clip) return null;
-  if (!clip.view || clip.view.repIndex !== clip.selectedRepIndex) {
-    let fx = 0.5;
-    let fy = 0.5;
-    const m = clip.markers;
-    const pts = (clip.points || []).filter((p) => p.time >= m.repStart && p.time <= m.lockout);
-    if (clip.hasReliableBarTrack && pts.length > 3) {
-      const xs = pts.map((p) => p.x);
-      const ys = pts.map((p) => 1 - p.y);
-      // The tracked point is often a plate at one end of the bar: lean halfway back toward the
-      // frame centre so the lifter stays in shot.
-      fx = 0.5 * ((Math.min(...xs) + Math.max(...xs)) / 2) + 0.25;
-      fy = 0.5 * ((Math.min(...ys) + Math.max(...ys)) / 2) + 0.25;
-    }
-    clip.view = { repIndex: clip.selectedRepIndex, fx, fy, maxZoom: 1.4 };
-  }
-  return clip.view;
 }
 
 // MARK: - Speed & RPE (always on screen)
@@ -942,13 +1105,14 @@ async function switchRep(slot, idx, resume) {
   const video = createHelperVideo();
   await loadVideo(video, clip.objectUrl);
   const [w0, w1] = repWindow(clip);
-  const cache = await decodeFrameWindow(video, w0, w1, { fps: 30 });
+  const cache = await decodeFrameWindow(video, w0, w1, { fps: 30, rotation: clip.rotation || 0 });
   video.removeAttribute('src');
   video.load();
   releaseFrameWindow(clip.cache);
   clip.cache = cache;
   updateRepPickers();
   if (state.clipA && state.clipB && !$('compareView').classList.contains('hidden')) {
+    applyLayout();
     rebuildTimeline();
     updateStats();
     clock.seek(0);
@@ -966,11 +1130,47 @@ function resetExportUI() {
   state.exportBlob = null;
 }
 
-function compositeSize() {
-  return state.layout === 'side' ? [1080, 1350] : [720, 1280];
+/**
+ * Share layout: 1080 wide, height chosen so both crops fill their panes (no black bars), with the
+ * stats footer underneath.
+ */
+function compositeLayout() {
+  const W = 1080;
+  const G = 6;
+  const cmp = currentComparison();
+  const unit = displayUnit();
+  const hasMax = e1rmValue(state.clipA, cmp.resolvedRPEA, unit) != null || e1rmValue(state.clipB, cmp.resolvedRPEB, unit) != null;
+  const footer = hasMax ? 186 : 150;
+  const aA = roiAspect(state.clipA);
+  const aB = roiAspect(state.clipB);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const kind = state.layout === 'ghost' ? 'ghost' : (state.panes?.kind || 'side');
+  let videoH;
+  if (kind === 'ghost') videoH = clamp(W / aA, 540, 1500);
+  else if (kind === 'side') videoH = clamp((W - G) / (aA + aB), 540, 1500);
+  else videoH = clamp(W / aA + W / aB + G, 600, 1700);
+  videoH = Math.round(videoH);
+  const panes = computePanes(W, videoH, kind === 'ghost' ? 'ghost' : 'split', G);
+  // computePanes may prefer the other arrangement for this canvas; keep what the user sees.
+  const forced = kind === 'ghost' ? panes : forcePaneKind(W, videoH, kind, aA, aB, G);
+  const H = Math.round((videoH + footer) / 2) * 2;
+  return { W, H, footer: H - videoH, panes: forced };
 }
 
-function renderComposite(ctx, W, H, t) {
+function forcePaneKind(W, H, kind, aA, aB, G) {
+  const clampF = (f) => Math.max(0.3, Math.min(0.7, f));
+  if (kind === 'side') {
+    const sw = W - G;
+    const f = clampF(aA / (aA + aB));
+    return { kind, a: { x: 0, y: 0, w: sw * f, h: H }, b: { x: sw * f + G, y: 0, w: sw * (1 - f), h: H } };
+  }
+  const sh = H - G;
+  const g = clampF((1 / aA) / (1 / aA + 1 / aB));
+  return { kind, a: { x: 0, y: 0, w: W, h: sh * g }, b: { x: 0, y: sh * g + G, w: W, h: sh * (1 - g) } };
+}
+
+function renderComposite(ctx, L, t) {
+  const { W, H, footer } = L;
   const s = state.timeline.sample(t);
   const cmp = currentComparison();
   ctx.fillStyle = '#0B0D11';
@@ -978,19 +1178,9 @@ function renderComposite(ctx, W, H, t) {
   const unit = displayUnit();
   const maxA = e1rmValue(state.clipA, cmp.resolvedRPEA, unit);
   const maxB = e1rmValue(state.clipB, cmp.resolvedRPEB, unit);
-  const footer = maxA != null || maxB != null ? 186 : 150;
-  const area = { x: 0, y: 0, w: W, h: H - footer };
-  const panes = [];
-  if (state.layout === 'side') {
-    panes.push({ slot: 'a', rect: { x: 0, y: 0, w: W / 2 - 3, h: area.h } });
-    panes.push({ slot: 'b', rect: { x: W / 2 + 3, y: 0, w: W / 2 - 3, h: area.h } });
-  } else if (state.layout === 'stack') {
-    panes.push({ slot: 'a', rect: { x: 0, y: 0, w: W, h: area.h / 2 - 3 } });
-    panes.push({ slot: 'b', rect: { x: 0, y: area.h / 2 + 3, w: W, h: area.h / 2 - 3 } });
-  } else {
-    panes.push({ slot: 'a', rect: area });
-    panes.push({ slot: 'b', rect: area, alpha: 0.5 });
-  }
+  const panes = L.panes.kind === 'ghost'
+    ? [{ slot: 'a', rect: L.panes.a }, { slot: 'b', rect: L.panes.b, alpha: 0.5 }]
+    : [{ slot: 'a', rect: L.panes.a }, { slot: 'b', rect: L.panes.b }];
   panes.forEach(({ slot, rect, alpha }) => {
     const clip = getClip(slot);
     const time = slot === 'a' ? s.timeA : s.timeB;
@@ -998,8 +1188,8 @@ function renderComposite(ctx, W, H, t) {
       ctx.fillStyle = '#000';
       ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
     }
-    const fit = drawClipFrame(ctx, clip.cache, time, rect, alpha ?? 1, viewFor(clip));
-    if (state.showPath) drawBarPath(ctx, clip, time, fit, COLOR[slot], 2);
+    const fit = drawClipFrame(ctx, clip.cache, time, rect, alpha ?? 1, roiFor(clip));
+    if (state.showPath) drawBarPath(ctx, clip, time, fit, COLOR[slot], 2, rect);
     if (!alpha) {
       ctx.fillStyle = COLOR[slot];
       ctx.beginPath();
@@ -1066,10 +1256,10 @@ async function exportVideo() {
   }
   const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
   state.exportExt = mime.includes('mp4') ? 'mp4' : 'webm';
-  const [W, H] = compositeSize();
+  const L = compositeLayout();
   const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
+  canvas.width = L.W;
+  canvas.height = L.H;
   const ctx = canvas.getContext('2d');
   const stream = canvas.captureStream(30);
   const rec = mime ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 }) : new MediaRecorder(stream);
@@ -1092,7 +1282,7 @@ async function exportVideo() {
   for (let loop = 0; loop < loops; loop++) {
     for (let i = 0; i < perLoop + holdFrames; i++) {
       const t = Math.min(state.timeline.duration, (Math.min(i, perLoop - 1) / fps) * speed);
-      renderComposite(ctx, W, H, t);
+      renderComposite(ctx, L, t);
       k++;
       $('exportProgressFill').style.width = `${Math.round((k / total) * 100)}%`;
       const target = startWall + (k * 1000) / fps;
@@ -1118,11 +1308,11 @@ async function onExportVideoClick() {
 
 async function exportImage() {
   if (!state.timeline) return;
-  const [W, H] = compositeSize();
+  const L = compositeLayout();
   const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  renderComposite(canvas.getContext('2d'), W, H, clock.time);
+  canvas.width = L.W;
+  canvas.height = L.H;
+  renderComposite(canvas.getContext('2d'), L, clock.time);
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
   if (blob) await shareBlob(blob, 'RepCompare.png');
 }
@@ -1154,7 +1344,7 @@ function setClip(slot, clip) { if (slot === 'a') state.clipA = clip; else state.
 function signed(v) { return `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}s`; }
 
 // Exposed for automated verification only
-window.__rc = { state, clock, getClip, aspectFitRect };
+window.__rc = { state, clock, getClip, aspectFitRect, roiFor, computePanes, compositeLayout, renderComposite, reorient, applyLayout };
 
 initSetup();
 initCompare();

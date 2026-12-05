@@ -9,7 +9,7 @@
  * and time-warped Phase mode — with zero seeking during playback.
  */
 
-import { captureFrameGrid, interpolatePoint } from './engine.js?v=9';
+import { captureFrameGrid, interpolatePoint, orientedSize, drawVideoOriented } from './engine.js?v=10';
 
 const TOTAL_BUDGET_BYTES = 200 * 1024 * 1024; // both clips together
 const MAX_LONG_SIDE = 720;
@@ -17,14 +17,14 @@ const MAX_LONG_SIDE = 720;
 /**
  * Decodes [t0, t1] of `video` into an array of bitmaps at `fps`, sized to fit the memory budget.
  */
-export async function decodeFrameWindow(video, t0, t1, { fps = 30, budgetBytes = TOTAL_BUDGET_BYTES / 2, onProgress } = {}) {
+export async function decodeFrameWindow(video, t0, t1, { fps = 30, budgetBytes = TOTAL_BUDGET_BYTES / 2, onProgress, rotation = 0 } = {}) {
   const dur = Number.isFinite(video.duration) ? video.duration : t1;
   const start = Math.max(0, t0);
   const end = Math.min(Math.max(start + 0.1, t1), Math.max(0.1, dur - 0.02));
   const count = Math.max(2, Math.round((end - start) * fps) + 1);
 
-  const vw = video.videoWidth || 1080;
-  const vh = video.videoHeight || 1920;
+  // Frames are stored upright (rotation applied once here, never during playback).
+  const [vw, vh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, rotation);
   const maxPixels = budgetBytes / (4 * count);
   let scale = Math.min(1, MAX_LONG_SIDE / Math.max(vw, vh), Math.sqrt(maxPixels / (vw * vh)));
   const w = Math.max(64, Math.round(vw * scale));
@@ -53,13 +53,13 @@ export async function decodeFrameWindow(video, t0, t1, { fps = 30, budgetBytes =
   await captureFrameGrid(video, gridTimes, (i, v) => {
     if (canBitmap) {
       const c = getCanvas();
-      c.ctx2d.drawImage(v, 0, 0, w, h);
+      drawVideoOriented(c.ctx2d, v, rotation, w, h);
       pending.push(createImageBitmap(c).then((bmp) => { frames[i] = bmp; }).finally(() => { c.busy = false; }));
     } else {
       const c = document.createElement('canvas');
       c.width = w;
       c.height = h;
-      c.getContext('2d').drawImage(v, 0, 0, w, h);
+      drawVideoOriented(c.getContext('2d'), v, rotation, w, h);
       frames[i] = c;
     }
   }, { onProgress, strict: false });
@@ -86,29 +86,39 @@ export function aspectFitRect(srcW, srcH, dstW, dstH) {
 }
 
 /**
- * Draws the clip frame at source time `t`, cross-fading neighbouring frames for buttery
- * slow motion. Returns the drawn rect (for overlays).
+ * Smallest crop of the (upright) frame that contains `roi` and matches the pane's aspect, so the
+ * lifter, bar and plates are always fully visible and the pane is filled with real picture
+ * instead of black bars. Falls back to letterboxing only when the frame itself runs out.
+ * Returns the crop in source pixels.
  */
-export function drawClipFrame(ctx, cache, t, rect, alpha = 1, view = null) {
+export function cropForPane(srcW, srcH, roi, paneW, paneH) {
+  const r = roi || { x0: 0, y0: 0, x1: 1, y1: 1 };
+  let cw = (r.x1 - r.x0) * srcW;
+  let ch = (r.y1 - r.y0) * srcH;
+  const cx = ((r.x0 + r.x1) / 2) * srcW;
+  const cy = ((r.y0 + r.y1) / 2) * srcH;
+  const target = paneW / Math.max(1, paneH);
+  if (cw / ch < target) cw = ch * target;
+  else ch = cw / target;
+  cw = Math.min(cw, srcW);
+  ch = Math.min(ch, srcH);
+  const x = Math.max(0, Math.min(srcW - cw, cx - cw / 2));
+  const y = Math.max(0, Math.min(srcH - ch, cy - ch / 2));
+  return { x, y, w: cw, h: ch };
+}
+
+/**
+ * Draws the clip frame at source time `t` into `rect`, cropped to the clip's region of interest,
+ * cross-fading neighbouring frames for smooth slow motion. Returns the rect the FULL frame maps
+ * to (overlays such as the bar path use it).
+ */
+export function drawClipFrame(ctx, cache, t, rect, alpha = 1, roi = null) {
   if (!cache || cache.frames.length === 0) return rect;
-  const fit = aspectFitRect(cache.w, cache.h, rect.w, rect.h);
-  // Smart framing: zoom in (up to view.maxZoom) toward the bar so the lifter fills the pane
-  // instead of sitting in letterbox bars. The returned rect is what overlays must use.
-  let w = fit.w;
-  let h = fit.h;
-  if (view && view.maxZoom > 1) {
-    const cover = Math.max(rect.w / fit.w, rect.h / fit.h);
-    const z = Math.max(1, Math.min(view.maxZoom, cover));
-    w *= z;
-    h *= z;
-  }
-  const place = (paneStart, paneLen, len, focus) => {
-    if (len <= paneLen + 0.5) return paneStart + (paneLen - len) / 2;
-    const ideal = paneStart + paneLen / 2 - focus * len;
-    return Math.max(paneStart + paneLen - len, Math.min(paneStart, ideal));
-  };
-  const x = place(rect.x, rect.w, w, view?.fx ?? 0.5);
-  const y = place(rect.y, rect.h, h, view?.fy ?? 0.5);
+  const crop = cropForPane(cache.w, cache.h, roi, rect.w, rect.h);
+  const scale = Math.min(rect.w / crop.w, rect.h / crop.h);
+  const dx = rect.x + (rect.w - crop.w * scale) / 2;
+  const dy = rect.y + (rect.h - crop.h * scale) / 2;
+  const full = { x: dx - crop.x * scale, y: dy - crop.y * scale, w: cache.w * scale, h: cache.h * scale };
   const pos = Math.max(0, Math.min(cache.count - 1, (t - cache.t0) * cache.fps));
   const i0 = Math.floor(pos);
   const i1 = Math.min(cache.count - 1, i0 + 1);
@@ -118,23 +128,28 @@ export function drawClipFrame(ctx, cache, t, rect, alpha = 1, view = null) {
   ctx.rect(rect.x, rect.y, rect.w, rect.h);
   ctx.clip();
   ctx.globalAlpha = alpha;
-  ctx.drawImage(cache.frames[i0], x, y, w, h);
+  ctx.drawImage(cache.frames[i0], full.x, full.y, full.w, full.h);
   if (frac > 0.04 && i1 !== i0) {
     ctx.globalAlpha = alpha * frac;
-    ctx.drawImage(cache.frames[i1], x, y, w, h);
+    ctx.drawImage(cache.frames[i1], full.x, full.y, full.w, full.h);
   }
   ctx.restore();
-  return { x, y, w, h };
+  return full;
 }
 
 /**
  * Draws the bar path trail (from rep start to `t`) and the current bar dot.
  */
-export function drawBarPath(ctx, clip, t, fitRect, color, scale = 1) {
+export function drawBarPath(ctx, clip, t, fitRect, color, scale = 1, clipRect = null) {
   if (!clip?.hasReliableBarTrack || !clip.points?.length) return;
   const startT = Math.min(clip.markers.repStart, t);
   const toXY = (p) => [fitRect.x + p.x * fitRect.w, fitRect.y + (1 - p.y) * fitRect.h];
   ctx.save();
+  if (clipRect) {
+    ctx.beginPath();
+    ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+    ctx.clip();
+  }
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   const trail = clip.points.filter((p) => p.time >= startT && p.time <= t);

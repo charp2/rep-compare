@@ -3,6 +3,8 @@
  * Only a couple of still JPEG frames per clip are sent; the video itself never leaves the device.
  */
 
+import { orientedSize, drawVideoOriented } from './engine.js?v=10';
+
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';
 const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -39,6 +41,8 @@ How to read the plates:
 - If the bar is clearly a trap/hex bar or safety squat bar, use a typical bar weight for it (trap bar ≈ 45–60 lb / 20–25 kg; SSB ≈ 65 lb / 30 kg) and say so.
 - Give your single best estimate even if unsure, and lower the confidence accordingly. Only report no plates if there truly is no loaded barbell visible.
 
+Orientation check: the frames should show the scene upright (floor at the bottom, gravity pointing down; for a bench press the bench and lifter are horizontal with the floor at the bottom). If the whole picture is turned sideways or upside down, set rotationToUpright to the clockwise rotation in degrees (90, 180 or 270) that would make it upright; otherwise "0".
+
 Return JSON only.`;
 
 const SCHEMA = {
@@ -59,8 +63,9 @@ const SCHEMA = {
     totalLoad: { type: 'NUMBER', description: 'bar + 2 × plates per side + collars' },
     confidence: { type: 'NUMBER', description: '0 to 1' },
     summary: { type: 'STRING', description: 'Short loading description, e.g. "4×45 per side + bar"' },
+    rotationToUpright: { type: 'STRING', enum: ['0', '90', '180', '270'], description: 'Clockwise degrees needed to make the frames upright (floor at the bottom)' },
   },
-  required: ['unit', 'barWeight', 'platesPerSide', 'collarsTotal', 'totalLoad', 'confidence', 'summary'],
+  required: ['unit', 'barWeight', 'platesPerSide', 'collarsTotal', 'totalLoad', 'confidence', 'summary', 'rotationToUpright'],
 };
 
 function extractJSON(text) {
@@ -100,7 +105,9 @@ export function interpretLoadReading(r) {
   const summary = breakdown
     ? `${breakdown} per side + ${fmt(bar)} bar${collars > 0 ? ` + ${fmt(collars)} collars` : ''}`
     : (typeof r.summary === 'string' ? r.summary.slice(0, 80) : '');
-  return { unit, total, kg: toKg(total, unit), confidence, summary };
+  const rot = parseInt(r.rotationToUpright, 10);
+  const rotationToUpright = [90, 180, 270].includes(rot) ? rot : 0;
+  return { unit, total, kg: toKg(total, unit), confidence, summary, rotationToUpright };
 }
 
 class GeminiError extends Error {
@@ -173,15 +180,14 @@ export async function readLoadWithGemini(jpegBase64List, key = getApiKey()) {
   throw lastErr || new GeminiError('Gemini couldn\u2019t read the load.');
 }
 
-/** Grab the current video frame as base64 JPEG (long side ≤ maxSide). */
-export function grabJpegBase64(video, maxSide = 1024, quality = 0.85) {
-  const vw = video.videoWidth || 720;
-  const vh = video.videoHeight || 1280;
+/** Grab the current video frame, turned upright, as base64 JPEG (long side ≤ maxSide). */
+export function grabJpegBase64(video, rotation = 0, maxSide = 1024, quality = 0.85) {
+  const [vw, vh] = orientedSize(video.videoWidth || 720, video.videoHeight || 1280, rotation);
   const s = Math.min(1, maxSide / Math.max(vw, vh));
   const c = document.createElement('canvas');
   c.width = Math.max(16, Math.round(vw * s));
   c.height = Math.max(16, Math.round(vh * s));
-  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  drawVideoOriented(c.getContext('2d'), video, rotation, c.width, c.height);
   const url = c.toDataURL('image/jpeg', quality);
   return url.slice(url.indexOf(',') + 1);
 }

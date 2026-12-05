@@ -10,6 +10,8 @@ Free, zero-login, 100% on-device. **Pick two lift videos — that's it.** RepCom
 3. Open **RepCompare**, tap **Rep A** and **Rep B**, pick your videos. The comparison plays automatically.
 
 ## What happens automatically
+- **Upright orientation:** sideways clips (for example, landscape recordings saved with a portrait tag) are detected from the motion axis and ceiling lighting and turned upright before analysis and playback. When a Gemini key is set, Gemini double-checks the orientation; a one-tap rotate button is also shown whenever a clip was auto-turned or uncertain.
+- **Framing & layout:** each video is cropped to the region the lifter, barbell and plates actually move through — never cutting them off — and the screen picks side-by-side or stacked (with per-clip proportions, and a side dock in phone landscape) to give both reps as many pixels as possible.
 - **Movement pattern:** bench/squat style (down first) vs. deadlift style (up first) is read from the motion — no lift picker.
 - **Rep finding:** start of descent, bottom/turnaround, and lockout are detected per rep (multi-rep clips get a small rep switcher).
 - **Bar speed in m/s:** the 450 mm plate is located by computer vision (ellipse fit on moving edges) and used as the scale. If no plate can be measured in both clips, the app compares drive times instead and says so.

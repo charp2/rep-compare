@@ -1106,6 +1106,298 @@ export function seekVideoOnce(video, targetTime, timeoutMs = 2500) {
 
 export const captureStats = { played: 0, playFailed: 0, filledBySeek: 0, captured: 0 };
 
+// MARK: - Orientation (which way is up) & framing
+
+/** Size of the upright image after rotating a vw×vh browser frame clockwise by `rot` degrees. */
+export function orientedSize(vw, vh, rot = 0) {
+  return rot === 90 || rot === 270 ? [vh, vw] : [vw, vh];
+}
+
+/**
+ * Draws `src` (video / image) rotated clockwise by `rot` so it fills a dw×dh canvas region
+ * (dw×dh is the UPRIGHT size).
+ */
+export function drawVideoOriented(ctx, src, rot, dw, dh) {
+  if (!rot) { ctx.drawImage(src, 0, 0, dw, dh); return; }
+  ctx.save();
+  if (rot === 90) { ctx.translate(dw, 0); ctx.rotate(Math.PI / 2); ctx.drawImage(src, 0, 0, dh, dw); }
+  else if (rot === 270) { ctx.translate(0, dh); ctx.rotate(-Math.PI / 2); ctx.drawImage(src, 0, 0, dh, dw); }
+  else { ctx.translate(dw, dh); ctx.rotate(Math.PI); ctx.drawImage(src, 0, 0, dw, dh); }
+  ctx.restore();
+}
+
+/** Rotates a w×h luma plane clockwise by `rot`. Returns { data, w, h }. */
+export function rotateGray(src, w, h, rot) {
+  if (!rot) return { data: src, w, h };
+  const out = new Float32Array(w * h);
+  if (rot === 180) {
+    for (let i = 0, n = w * h; i < n; i++) out[n - 1 - i] = src[i];
+    return { data: out, w, h };
+  }
+  const W = h; // rotated width
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      // 90° cw: (x, y) → (h-1-y, x); 270° cw: (x, y) → (y, w-1-x)
+      const k = rot === 90 ? x * W + (h - 1 - y) : (w - 1 - x) * W + y;
+      out[k] = src[row + x];
+    }
+  }
+  return { data: out, w: h, h: w };
+}
+
+/**
+ * Best vertical shift (px, +down) of the moving horizontal edges between two frames, or null when
+ * too little moved. Shared by the bar-flow tracker and the orientation probe.
+ */
+function frameVerticalShift(prev, cur, w, h, maxShift) {
+  const activeCoords = [];
+  for (let y = maxShift + 1; y < h - maxShift - 1; y += 2) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x += 2) {
+      const k = row + x;
+      if (Math.abs(cur[k] - prev[k]) <= 11) continue;
+      const gyPrev = Math.abs(prev[k + w] - prev[k - w]);
+      const gyCur = Math.abs(cur[k + w] - cur[k - w]);
+      if (gyPrev + gyCur < 22) continue;
+      activeCoords.push(x, y);
+    }
+  }
+  if (activeCoords.length < 20) return null;
+  let bestS = 0;
+  let bestErr = Infinity;
+  const errs = new Float64Array(2 * maxShift + 1);
+  for (let s = -maxShift; s <= maxShift; s++) {
+    let err = 0;
+    for (let i = 0; i < activeCoords.length; i += 2) {
+      const x = activeCoords[i];
+      const y = activeCoords[i + 1];
+      err += Math.abs(cur[(y + s) * w + x] - prev[y * w + x]);
+    }
+    errs[s + maxShift] = err;
+    if (err < bestErr) { bestErr = err; bestS = s; }
+  }
+  let refinedS = bestS;
+  if (bestS > -maxShift && bestS < maxShift) {
+    const eL = errs[bestS - 1 + maxShift];
+    const eC = errs[bestS + maxShift];
+    const eR = errs[bestS + 1 + maxShift];
+    const denom = 2 * (eL - 2 * eC + eR);
+    if (Math.abs(denom) > 1e-6) refinedS = bestS + Math.max(-0.5, Math.min(0.5, (eL - eR) / denom));
+  }
+  return { shift: refinedS, active: activeCoords.length / 2 };
+}
+
+/**
+ * 2D translation (dx, dy in px, +right/+down) of the moving edges between two frames, or null when
+ * too little moved. Searching 2D jointly avoids the 1D aperture illusion where a round plate or
+ * angled limb sliding sideways looks like a vertical jump to a 1D matcher.
+ */
+function frameShift2D(prev, cur, w, h, maxShift) {
+  const pts = [];
+  const margin = maxShift + 2;
+  for (let y = margin; y < h - margin; y += 2) {
+    const row = y * w;
+    for (let x = margin; x < w - margin; x += 2) {
+      const k = row + x;
+      if (Math.abs(cur[k] - prev[k]) <= 11) continue;
+      const gx = Math.abs(prev[k + 1] - prev[k - 1]) + Math.abs(cur[k + 1] - cur[k - 1]);
+      const gy = Math.abs(prev[k + w] - prev[k - w]) + Math.abs(cur[k + w] - cur[k - w]);
+      if (gx + gy < 26) continue;
+      pts.push(x, y);
+    }
+  }
+  if (pts.length < 24) return null;
+  // Cap work per pair by subsampling uniformly when large areas move.
+  if (pts.length > 480) {
+    const step = Math.ceil(pts.length / 480) * 2;
+    const sub = [];
+    for (let i = 0; i < pts.length; i += step) sub.push(pts[i], pts[i + 1]);
+    pts.length = 0;
+    pts.push(...sub);
+  }
+  const cost = (dx, dy) => {
+    let err = 0;
+    const off = dy * w + dx;
+    for (let i = 0; i < pts.length; i += 2) {
+      const k = pts[i + 1] * w + pts[i];
+      err += Math.abs(cur[k + off] - prev[k]);
+    }
+    // Tiny norm tie-breaker so unconstrained motion along a straight bar shaft stays at 0.
+    return err * (1 + 1e-3 * (dx * dx + dy * dy));
+  };
+  const e0 = cost(0, 0);
+  let bestDx = 0, bestDy = 0, bestE = e0;
+  for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+    for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+      const e = cost(dx, dy);
+      if (e < bestE) { bestE = e; bestDx = dx; bestDy = dy; }
+    }
+  }
+  const cx = bestDx, cy = bestDy;
+  for (let dy = Math.max(-maxShift, cy - 1); dy <= Math.min(maxShift, cy + 1); dy++) {
+    for (let dx = Math.max(-maxShift, cx - 1); dx <= Math.min(maxShift, cx + 1); dx++) {
+      const e = cost(dx, dy);
+      if (e < bestE) { bestE = e; bestDx = dx; bestDy = dy; }
+    }
+  }
+  const drop = e0 - bestE;
+  if (drop <= e0 * 0.12) return { dx: 0, dy: 0, gainX: 0, gainY: 0 };
+  // Drop any axis component that barely improves on leaving that axis at 0 (bar-shaft aperture).
+  const eNoX = bestDx === 0 ? bestE : cost(0, bestDy);
+  const eNoY = bestDy === 0 ? bestE : cost(bestDx, 0);
+  const gainX = Math.max(0, eNoX - bestE);
+  const gainY = Math.max(0, eNoY - bestE);
+  const dx = gainX < drop * 0.08 ? 0 : bestDx;
+  const dy = gainY < drop * 0.08 ? 0 : bestDy;
+  return { dx, dy, gainX, gainY };
+}
+
+/**
+ * Works out how the browser's frames must be rotated so gravity points down.
+ * 1. Axis: a barbell lift travels along gravity, so we measure 2D frame-to-frame motion (dx, dy)
+ *    and compare horizontal vs vertical excursion and shift energy.
+ * 2. Sign (only needed when the clip is sideways): ceilings, light fixtures and windows are
+ *    brighter than gym floors, and a pull that ends at lockout moved upward from the floor.
+ * Upright clips are never flipped 180° by these local cues (very rare; the AI check can).
+ */
+export function estimateOrientation(frames, w, h) {
+  const n = frames.length;
+  const maxShift = Math.max(6, Math.round(Math.max(w, h) * 0.055));
+  const stride = Math.max(1, Math.floor(n / 50));
+  let eV = 0, eH = 0, gV = 0, gH = 0;
+  let cV = 0, cH = 0, loV = 0, hiV = 0, loH = 0, hiH = 0;
+  const traceH = [0];
+  let busy = 0, checked = 0;
+  for (let f = stride; f < n; f += stride) {
+    const a = frames[f - stride];
+    const b = frames[f];
+    const m = frameShift2D(a, b, w, h, maxShift);
+    if (m) {
+      eH += Math.abs(m.dx);
+      eV += Math.abs(m.dy);
+      gH += m.gainX;
+      gV += m.gainY;
+      cH += m.dx;
+      cV += m.dy;
+      loH = Math.min(loH, cH); hiH = Math.max(hiH, cH);
+      loV = Math.min(loV, cV); hiV = Math.max(hiV, cV);
+    }
+    traceH.push(cH);
+    // Whole-frame motion = camera moving, not the bar: don't trust the axis then.
+    let changed = 0;
+    for (let k = 0; k < a.length; k += 7) if (Math.abs(a[k] - b[k]) > 14) changed++;
+    if (changed / Math.ceil(a.length / 7) > 0.45) busy++;
+    checked++;
+  }
+  const rangeH = hiH - loH;
+  const rangeV = hiV - loV;
+  const energyRatio = (eH + 0.5) / (eV + 0.5);
+  const rangeRatio = (rangeH + 1) / (rangeV + 1);
+  const gainRatio = (gH + 10) / (gV + 10);
+  const axisRatio = Math.sqrt(energyRatio * rangeRatio);
+  const cameraMoving = checked > 0 && busy / checked > 0.4;
+  const sideways = !cameraMoving && rangeH >= Math.min(6, w * 0.05) && axisRatio > 1.65 && gainRatio > 1.4;
+
+  // Brightness & ceiling-light highlights on the left vs right bands (raw coordinates).
+  const mean = new Float32Array(w * h);
+  let samples = 0;
+  for (let f = 0; f < n; f += Math.max(1, Math.floor(n / 24))) {
+    const fr = frames[f];
+    for (let k = 0; k < mean.length; k++) mean[k] += fr[k];
+    samples++;
+  }
+  const inv = 1 / Math.max(1, samples);
+  let maxV = 0;
+  for (let k = 0; k < mean.length; k++) { mean[k] *= inv; if (mean[k] > maxV) maxV = mean[k]; }
+  const band = Math.max(2, Math.round(w * 0.28));
+  const hiThresh = Math.max(210, maxV * 0.9);
+  let sumL = 0, sumR = 0, hiL = 0, hiR = 0, cnt = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < band; x++) {
+      const l = mean[y * w + x];
+      const r = mean[y * w + (w - 1 - x)];
+      sumL += l; sumR += r; cnt++;
+      if (l >= hiThresh) hiL++;
+      if (r >= hiThresh) hiR++;
+    }
+  }
+  const avg = (sumL + sumR) / Math.max(1, 2 * cnt);
+  const lumaDiff = ((sumL - sumR) / Math.max(1, cnt)) / Math.max(1, avg);
+  const hiDiff = hiL + hiR >= Math.max(6, cnt * 0.002) ? (hiL - hiR) / (hiL + hiR + 12) : 0;
+  // Pull ending near lockout: bar started on the floor and moved UPWARD without returning.
+  let pullCue = 0;
+  if (traceH.length >= 8 && rangeH >= 8) {
+    const k0 = Math.max(1, Math.floor(traceH.length * 0.15));
+    const startH = traceH.slice(0, k0).reduce((a, b) => a + b, 0) / k0;
+    const endH = traceH.slice(-k0).reduce((a, b) => a + b, 0) / k0;
+    let peakH = startH;
+    for (const v of traceH) if (Math.abs(v - startH) > Math.abs(peakH - startH)) peakH = v;
+    const net = peakH - startH;
+    if (Math.abs(net) >= 8 && Math.abs(endH - peakH) < 0.28 * Math.abs(net)) {
+      // Moved toward left (net < 0) → left is up (90° cw, +); toward right (net > 0) → right is up (270° cw, -).
+      pullCue = net < 0 ? 0.35 : -0.35;
+    }
+  }
+  // >0 means the LEFT edge looks like the top (90° cw); <0 means the RIGHT edge (270° cw).
+  const brightness = lumaDiff + 0.45 * hiDiff + pullCue;
+
+  let rotation = 0;
+  let confidence;
+  if (sideways) {
+    rotation = brightness >= 0 ? 90 : 270;
+    confidence = Math.min(1, 0.45 + Math.abs(brightness) * 1.4);
+  } else {
+    confidence = cameraMoving ? 0.5 : Math.min(1, 0.55 + Math.max(0, 1 - axisRatio) * 0.5);
+  }
+  return { rotation, sideways, confidence, axisRatio, brightness, cameraMoving, rangeV, rangeH };
+}
+
+/**
+ * Region (normalized, y down) that the lifter, bar and plates occupy during [t0, t1]: everything
+ * that moves, with a margin. Null when nothing clearly moved (then the whole frame is shown).
+ */
+export function computeMotionROI(frames, times, w, h, t0, t1) {
+  const n = frames.length;
+  const count = new Uint16Array(w * h);
+  let used = 0;
+  for (let f = 1; f < n; f++) {
+    if (times[f] < t0 || times[f] > t1) continue;
+    const a = frames[f - 1];
+    const b = frames[f];
+    for (let k = 0; k < count.length; k++) if (Math.abs(a[k] - b[k]) > 14) count[k]++;
+    used++;
+  }
+  if (used < 3) return null;
+  const need = Math.max(2, Math.round(used * 0.08));
+  const colMass = new Float64Array(w);
+  const rowMass = new Float64Array(h);
+  let total = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (count[y * w + x] >= need) { colMass[x]++; rowMass[y]++; total++; }
+    }
+  }
+  if (total < w * h * 0.004) return null;
+  const range = (mass, len) => {
+    let acc = 0;
+    let lo = 0;
+    let hi = len - 1;
+    for (let i = 0; i < len; i++) { acc += mass[i]; if (acc >= total * 0.015) { lo = i; break; } }
+    acc = 0;
+    for (let i = len - 1; i >= 0; i--) { acc += mass[i]; if (acc >= total * 0.015) { hi = i; break; } }
+    return [lo / len, (hi + 1) / len];
+  };
+  let [x0, x1] = range(colMass, w);
+  let [y0, y1] = range(rowMass, h);
+  const mx = Math.max(0.14 * (x1 - x0), 0.05);
+  const my = Math.max(0.14 * (y1 - y0), 0.05);
+  x0 = Math.max(0, x0 - mx); x1 = Math.min(1, x1 + mx);
+  y0 = Math.max(0, y0 - my); y1 = Math.min(1, y1 + my);
+  if (x1 - x0 < 0.2 || y1 - y0 < 0.2) return null;
+  return { x0, y0, x1, y1 };
+}
+
 /**
  * Visits every time in `gridTimes` (ascending) and calls `onFrame(i, video)` once per slot while
  * that frame is on the video element. Fast path: plays the muted clip through the range and
@@ -1206,19 +1498,22 @@ export async function captureFrameGrid(video, gridTimes, onFrame, { onProgress, 
  *
  * Only sets `hasReliableBarTrack = true` when a genuine barbell/plate lock passes gating.
  */
-export async function analyzeVideoAuto(video, onProgress) {
+export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRotation = null } = {}) {
   const duration = Math.max(0.2, video.duration || 1);
   const aspect = (video.videoWidth || 1080) / Math.max(1, video.videoHeight || 1920);
   const longSide = 160;
-  const w = aspect >= 1 ? longSide : Math.max(80, Math.round(longSide * aspect));
-  const h = aspect >= 1 ? Math.max(80, Math.round(longSide / aspect)) : longSide;
+  // Frames are captured exactly as the browser presents them, then turned upright below.
+  const rw = aspect >= 1 ? longSide : Math.max(80, Math.round(longSide * aspect));
+  const rh = aspect >= 1 ? Math.max(80, Math.round(longSide / aspect)) : longSide;
+  const w0 = rw;
+  const h0 = rh;
 
   const sampleFPS = Math.min(20, Math.max(12, 84 / duration));
   const frameCount = Math.max(28, Math.min(100, Math.round(duration * sampleFPS)));
 
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  canvas.width = w0;
+  canvas.height = h0;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   const gridTimes = [];
@@ -1229,9 +1524,9 @@ export async function analyzeVideoAuto(video, onProgress) {
   const times = new Array(frameCount);
 
   await captureFrameGrid(video, gridTimes, (i, v) => {
-    ctx.drawImage(v, 0, 0, w, h);
-    const img = ctx.getImageData(0, 0, w, h).data;
-    const gray = new Float32Array(w * h);
+    ctx.drawImage(v, 0, 0, w0, h0);
+    const img = ctx.getImageData(0, 0, w0, h0).data;
+    const gray = new Float32Array(w0 * h0);
     for (let p = 0, q = 0; p < img.length; p += 4, q++) {
       gray[q] = img[p] * 0.299 + img[p + 1] * 0.587 + img[p + 2] * 0.114;
     }
@@ -1245,6 +1540,17 @@ export async function analyzeVideoAuto(video, onProgress) {
   // Guarantee strictly increasing times (velocity math divides by dt).
   for (let i = 1; i < frameCount; i++) {
     if (!(times[i] > times[i - 1] + 1e-4)) times[i] = times[i - 1] + 1e-3;
+  }
+
+  // Which way is up? (sideways phone recordings, wrong rotation flags). Everything downstream —
+  // tracking, plate scale, playback, crops — works on upright frames.
+  const orientation = forcedRotation != null
+    ? { rotation: forcedRotation, sideways: forcedRotation % 180 !== 0, confidence: 1, forced: true }
+    : estimateOrientation(frames, w0, h0);
+  const rotation = orientation.rotation;
+  const [w, h] = orientedSize(w0, h0, rotation);
+  if (rotation) {
+    for (let i = 0; i < frameCount; i++) frames[i] = rotateGray(frames[i], w0, h0, rotation).data;
   }
 
   // Stage 1: Compute horizontal-edge moving-pixel vertical optical flow (ignores vertical rack posts & static torso!)
@@ -1295,10 +1601,17 @@ export async function analyzeVideoAuto(video, onProgress) {
   if (motionPattern === 'concentricFirst') {
     reps = refineFloorStartReps(reps, chosenPoints, duration);
   }
+  // Auto-crop: the region the lifter, bar and plates occupy during each rep.
+  reps = reps.map((r) => ({
+    ...r,
+    roi: computeMotionROI(frames, times, w, h, r.markers.repStart - 0.4, r.markers.lockout + 0.3),
+  }));
   const idx = primaryRepIndex(reps);
   if (onProgress) onProgress(1.0);
 
   return {
+    rotation,
+    orientation,
     motionPattern,
     flowPoints,
     rigidDiagnostics: rigidResult ? {
@@ -1555,59 +1868,14 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
   yIntegrated[0] = 0;
 
   for (let f = 1; f < n; f++) {
-    const prev = frames[f - 1];
-    const cur = frames[f];
-
-    const activeCoords = [];
-    for (let y = maxShift + 1; y < h - maxShift - 1; y += 2) {
-      const row = y * w;
-      for (let x = 2; x < w - 2; x += 2) {
-        const k = row + x;
-        if (Math.abs(cur[k] - prev[k]) <= 11) continue;
-        // Require horizontal-edge vertical gradient (barbell shaft & plate rims!)
-        const gyPrev = Math.abs(prev[k + w] - prev[k - w]);
-        const gyCur = Math.abs(cur[k + w] - cur[k - w]);
-        if (gyPrev + gyCur < 22) continue;
-        activeCoords.push(x, y);
-      }
-    }
-
-    if (activeCoords.length < 20) {
+    // Horizontal-edge moving pixels only (barbell shaft & plate rims; not rack posts or torso).
+    const res = frameVerticalShift(frames[f - 1], frames[f], w, h, maxShift);
+    if (!res) {
       yIntegrated[f] = yIntegrated[f - 1];
       continue;
     }
-
-    let bestS = 0;
-    let bestErr = Infinity;
-    const errs = new Float64Array(2 * maxShift + 1);
-
-    for (let s = -maxShift; s <= maxShift; s++) {
-      let err = 0;
-      for (let i = 0; i < activeCoords.length; i += 2) {
-        const x = activeCoords[i];
-        const y = activeCoords[i + 1];
-        err += Math.abs(cur[(y + s) * w + x] - prev[y * w + x]);
-      }
-      errs[s + maxShift] = err;
-      if (err < bestErr) {
-        bestErr = err;
-        bestS = s;
-      }
-    }
-
-    let refinedS = bestS;
-    if (bestS > -maxShift && bestS < maxShift) {
-      const eL = errs[bestS - 1 + maxShift];
-      const eC = errs[bestS + maxShift];
-      const eR = errs[bestS + 1 + maxShift];
-      const denom = 2 * (eL - 2 * eC + eR);
-      if (Math.abs(denom) > 1e-6) {
-        refinedS = bestS + Math.max(-0.5, Math.min(0.5, (eL - eR) / denom));
-      }
-    }
-
-    // Moving UP in image corresponds to negative refinedS -> positive upward dy!
-    const dyNorm = -refinedS / Math.max(1, h);
+    // Moving UP in image corresponds to negative shift -> positive upward dy!
+    const dyNorm = -res.shift / Math.max(1, h);
     yIntegrated[f] = yIntegrated[f - 1] + dyNorm;
   }
 
@@ -1651,9 +1919,9 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
 /**
  * Decodes one frame at (w × h) and returns RGB + luma planes.
  */
-async function grabFrameRGB(video, t, w, h, ctx) {
+async function grabFrameRGB(video, t, w, h, ctx, rotation = 0) {
   await seekVideoOnce(video, t);
-  ctx.drawImage(video, 0, 0, w, h);
+  drawVideoOriented(ctx, video, rotation, w, h);
   const img = ctx.getImageData(0, 0, w, h).data;
   const n = w * h;
   const r = new Float32Array(n);
@@ -1882,10 +2150,9 @@ function findShapedEllipse(E, a, b, xRange, yRange) {
  * Vertical semi-axis = true radius even when the camera sees the plate obliquely.
  * Returns `{ failed: true }` whenever the measurement isn't trustworthy (app then hides m/s).
  */
-export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoints }) {
+export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoints, rotation = 0 }) {
   if (!trackPoints?.length || !(topTime > bottomTime)) return { failed: true, reason: 'no-track' };
-  const vw = video.videoWidth || 1080;
-  const vh = video.videoHeight || 1920;
+  const [vw, vh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, rotation);
   const longSide = 480;
   const w = vw >= vh ? longSide : Math.max(160, Math.round(longSide * vw / vh));
   const h = vw >= vh ? Math.max(160, Math.round(longSide * vh / vw)) : longSide;
@@ -1895,8 +2162,8 @@ export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoin
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   const con = topTime - bottomTime;
-  const Ft = await grabFrameRGB(video, topTime, w, h, ctx);
-  const Fb = await grabFrameRGB(video, bottomTime, w, h, ctx);
+  const Ft = await grabFrameRGB(video, topTime, w, h, ctx, rotation);
+  const Fb = await grabFrameRGB(video, bottomTime, w, h, ctx, rotation);
   const et = findPlateEllipse(buildMovingEdgeMap(Ft, Fb), {});
   if (!et || et.coverage < 0.55) return { failed: true, reason: 'no-plate-top', debug: { et, w, h } };
 
@@ -1905,7 +2172,7 @@ export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoin
   let debugBottom = null;
   for (const frac of [0, 0.2, 0.4, 0.6]) {
     const tf = bottomTime + frac * con;
-    const F = frac === 0 ? Fb : await grabFrameRGB(video, tf, w, h, ctx);
+    const F = frac === 0 ? Fb : await grabFrameRGB(video, tf, w, h, ctx, rotation);
     const dTrack = trackTop - interpolatePoint(trackPoints, tf).smoothY; // normalized, >0
     if (!(dTrack > 0.008)) continue;
     const dTrackPx = dTrack * h;

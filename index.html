@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=9" />
+  <link rel="stylesheet" href="./styles.css?v=10" />
 </head>
 <body>
   <main class="app-shell">
@@ -65,32 +65,32 @@
     <section id="compareView" class="compare-view hidden" aria-label="Synced comparison">
       <header class="top-bar">
         <button id="newBtn" class="icon-btn" aria-label="New comparison">‹</button>
-        <div class="top-title">
-          <span id="topTitle">Drive sync</span>
-          <span id="topSub" class="top-sub">Real time</span>
-        </div>
-        <div class="top-actions">
-          <button id="layoutBtn" class="icon-btn" aria-label="Change layout" title="Layout">
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
-          </button>
-          <button id="shareBtn" class="icon-btn" aria-label="Share" title="Share">
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-        </div>
+        <div id="modeBar" class="segmented" role="tablist" aria-label="Sync"></div>
+        <button id="shareBtn" class="icon-btn" aria-label="Share" title="Share">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
       </header>
 
-      <div id="stage" class="stage side">
+      <div id="stage" class="stage">
         <div id="paneA" class="pane">
           <canvas id="canvasA"></canvas>
           <span class="pane-badge a">A</span>
           <span id="chipA" class="time-chip mono">0.00s</span>
           <button id="repPickA" class="rep-pick hidden" type="button"></button>
+          <button id="rotA" class="pane-rot hidden" type="button" aria-label="Rotate video A" title="Rotate">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span id="paneBusyA" class="pane-busy hidden"></span>
         </div>
         <div id="paneB" class="pane">
           <canvas id="canvasB"></canvas>
           <span class="pane-badge b">B</span>
           <span id="chipB" class="time-chip mono">0.00s</span>
           <button id="repPickB" class="rep-pick hidden" type="button"></button>
+          <button id="rotB" class="pane-rot hidden" type="button" aria-label="Rotate video B" title="Rotate">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span id="paneBusyB" class="pane-busy hidden"></span>
         </div>
       </div>
 
@@ -114,7 +114,8 @@
         </div>
       </button>
 
-      <div class="scrubber">
+      <div class="transport">
+        <button id="playBtn" class="play" type="button" aria-label="Play or pause"></button>
         <div id="scrubTrack" class="scrub-track" role="slider" aria-label="Timeline">
           <div class="scrub-rail"><div id="scrubFill" class="scrub-fill"></div></div>
           <div id="scrubTick" class="scrub-tick"></div>
@@ -128,16 +129,16 @@
         <button id="stepBack" class="ctrl" type="button" aria-label="Previous frame">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 6 9 12l6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button id="playBtn" class="play" type="button" aria-label="Play or pause"></button>
         <button id="stepFwd" class="ctrl" type="button" aria-label="Next frame">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button id="pathBtn" class="ctrl active" type="button" aria-label="Toggle bar path" title="Bar path">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 20c-1.5-3-1.5-6 0-8s1.5-5 0-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/></svg>
         </button>
+        <button id="layoutBtn" class="ctrl" type="button" aria-label="Overlay reps" title="Overlay">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3.5" y="5.5" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="5.5" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+        </button>
       </div>
-
-      <div id="modeBar" class="segmented" role="tablist" aria-label="Sync"></div>
     </section>
   </main>
 
@@ -230,6 +231,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=9"></script>
+  <script type="module" src="./app.js?v=10"></script>
 </body>
 </html>

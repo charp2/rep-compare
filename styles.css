@@ -105,23 +105,21 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .icon-btn.small { width: 28px; height: 28px; font-size: 13px; color: var(--muted); }
 
 /* ---------------- Compare ---------------- */
+/* Fixed to the viewport (not 100dvh): no dead strip under the controls in iOS standalone mode. */
 .compare-view {
-  height: 100vh; height: 100dvh;
+  position: fixed; inset: 0; z-index: 10;
+  max-width: 900px; margin: 0 auto;
   display: flex; flex-direction: column;
-  padding: var(--safe-t) 0 calc(var(--safe-b) + 8px);
+  padding: var(--safe-t) env(safe-area-inset-right, 0px) calc(var(--safe-b) + 4px) env(safe-area-inset-left, 0px);
+  background: var(--bg);
   user-select: none; -webkit-user-select: none;
 }
-.top-bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; flex: none; }
-.top-title { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; }
-#topTitle { font-weight: 700; font-size: 15px; }
-.top-sub { color: var(--muted); font-size: 12px; }
-.top-actions { display: flex; }
+.top-bar { display: flex; align-items: center; gap: 6px; padding: 4px 6px; flex: none; }
+.top-bar .segmented { flex: 1; min-width: 0; margin: 0; }
 
-.stage { flex: 1; min-height: 0; display: grid; gap: 4px; padding: 0 6px; }
-.stage.side { grid-template-columns: 1fr 1fr; }
-.stage.stack { grid-template-rows: 1fr 1fr; }
-.stage.ghost { grid-template-columns: 1fr; }
-.pane { position: relative; min-width: 0; min-height: 0; border-radius: 12px; overflow: hidden; background: #000; }
+/* Panes are placed by JS (side-by-side or stacked, sized to each clip's crop). */
+.stage { position: relative; flex: 1; min-height: 0; margin: 0 4px; }
+.pane { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: 10px; overflow: hidden; background: #000; }
 .pane canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .pane-badge {
   position: absolute; top: 8px; left: 8px; width: 22px; height: 22px; border-radius: 7px;
@@ -140,11 +138,21 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
   padding: 5px 10px; border-radius: 999px; background: rgba(0, 0, 0, .78);
   font-size: 12px; font-weight: 700; white-space: nowrap;
 }
+.pane-rot {
+  position: absolute; left: 6px; bottom: 6px; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center; background: rgba(0, 0, 0, .72); color: #fff;
+}
+.pane-rot:active { background: rgba(40, 44, 54, .9); }
+.pane-busy {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  padding: 7px 12px; border-radius: 10px; background: rgba(0, 0, 0, .82);
+  font-size: 12.5px; font-weight: 700; white-space: nowrap;
+}
 
 /* Stats */
 .stats-row {
   flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;
-  margin: 8px 10px 0; padding: 10px 12px; border-radius: 14px; background: var(--surface);
+  margin: 6px 6px 0; padding: 8px 12px; border-radius: 14px; background: var(--surface);
   text-align: left; width: auto;
 }
 .stats-row:active { background: var(--surface-2); }
@@ -198,46 +206,46 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .key-save { padding: 0 16px; height: 40px; border-radius: 10px; background: var(--text); color: var(--bg); font-weight: 700; font-size: 14px; }
 .sheet-note a { color: var(--a); font-weight: 600; text-decoration: none; }
 
-/* Scrubber */
-.scrubber { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 16px 0; }
-.scrub-track { position: relative; flex: 1; height: 28px; touch-action: none; cursor: pointer; }
-.scrub-rail { position: absolute; left: 0; right: 0; top: 12px; height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
+/* Transport: play + scrubber + clock on one line */
+.transport { flex: none; display: flex; align-items: center; gap: 12px; padding: 6px 14px 0 10px; }
+.scrub-track { position: relative; flex: 1; height: 32px; touch-action: none; cursor: pointer; }
+.scrub-rail { position: absolute; left: 0; right: 0; top: 14px; height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .scrub-fill { height: 100%; width: 0; background: var(--text); }
-.scrub-tick { position: absolute; top: 7px; width: 2px; height: 14px; margin-left: -1px; border-radius: 1px; background: var(--muted); }
+.scrub-tick { position: absolute; top: 9px; width: 2px; height: 14px; margin-left: -1px; border-radius: 1px; background: var(--muted); }
 .scrub-thumb {
-  position: absolute; top: 6px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%;
+  position: absolute; top: 8px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%;
   background: var(--text); box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
 }
-.clock { min-width: 58px; text-align: right; color: var(--muted); font-size: 12.5px; }
+.clock { min-width: 54px; text-align: right; color: var(--muted); font-size: 12.5px; }
 
-/* Controls */
-.controls { flex: none; display: flex; align-items: center; justify-content: center; gap: 14px; padding: 4px 0 6px; }
+/* Secondary controls */
+.controls { flex: none; display: flex; align-items: center; justify-content: space-around; padding: 2px 12px 0; }
 .ctrl {
-  width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
+  width: 42px; height: 40px; border-radius: 12px; display: grid; place-items: center;
   color: var(--muted); font-size: 14px; font-weight: 700;
 }
 .ctrl:active { background: var(--surface-2); }
 .ctrl.active { color: var(--text); background: var(--surface); }
 .play {
-  position: relative; width: 58px; height: 58px; border-radius: 50%; background: var(--text);
+  position: relative; flex: none; width: 44px; height: 44px; border-radius: 50%; background: var(--text);
 }
 .play:active { transform: scale(.96); }
 .play::before {
   content: ''; position: absolute; left: 50%; top: 50%;
-  width: 0; height: 0; margin: -10px 0 0 -6px;
-  border-style: solid; border-width: 10px 0 10px 17px; border-color: transparent transparent transparent var(--bg);
+  width: 0; height: 0; margin: -8px 0 0 -5px;
+  border-style: solid; border-width: 8px 0 8px 14px; border-color: transparent transparent transparent var(--bg);
 }
 .play.playing::before {
-  width: 16px; height: 20px; margin: -10px 0 0 -8px; border: 0;
-  background: linear-gradient(90deg, var(--bg) 0 5px, transparent 5px 11px, var(--bg) 11px 16px);
+  width: 14px; height: 16px; margin: -8px 0 0 -7px; border: 0;
+  background: linear-gradient(90deg, var(--bg) 0 4.5px, transparent 4.5px 9.5px, var(--bg) 9.5px 14px);
 }
 
 /* Sync modes */
 .segmented {
   flex: none; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px;
-  margin: 0 12px; padding: 3px; border-radius: 12px; background: var(--surface);
+  padding: 3px; border-radius: 12px; background: var(--surface);
 }
-.seg { padding: 8px 4px; border-radius: 9px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.seg { padding: 7px 2px; border-radius: 9px; color: var(--muted); font-size: 13px; font-weight: 600; }
 .seg.active { background: var(--surface-2); color: var(--text); }
 
 /* ---------------- Sheets ---------------- */
@@ -302,3 +310,25 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 @media (min-height: 760px) {
   .stat-rpe strong { font-size: 26px; }
 }
+
+/* Landscape phone: dock controls on the right so the videos get the full screen height. */
+@media (max-height: 520px) and (min-width: 560px) {
+  .compare-view {
+    max-width: none;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 252px;
+    grid-template-rows: auto 1fr auto auto;
+  }
+  .stage { grid-column: 1; grid-row: 1 / -1; margin: 4px 2px 4px 4px; }
+  .top-bar { grid-column: 2; gap: 3px; padding: 4px 6px 0; }
+  .top-bar .icon-btn { width: 32px; height: 32px; font-size: 20px; }
+  .top-bar .seg { font-size: 11px; padding: 6px 1px; }
+  .stats-row { grid-column: 2; align-self: center; margin: 4px 6px; padding: 8px 10px; }
+  .stat-rpe strong { font-size: 20px; }
+  .stat-speed, .stat-e1rm { font-size: 11.5px; }
+  .transport { grid-column: 2; gap: 8px; padding: 2px 10px 0 8px; }
+  .play { width: 38px; height: 38px; }
+  .controls { grid-column: 2; padding: 0 6px 2px; }
+  .ctrl { width: 38px; height: 36px; }
+}
+
