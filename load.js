@@ -3,7 +3,7 @@
  * Only a couple of still JPEG frames per clip are sent; the video itself never leaves the device.
  */
 
-import { orientedSize, drawVideoOriented } from './engine.js?v=10';
+import { orientedSize, drawVideoOriented } from './engine.js?v=11';
 
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';

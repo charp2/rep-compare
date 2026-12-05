@@ -11,7 +11,7 @@ import {
   estimateOneRepMax,
   orientedSize,
   drawVideoOriented,
-} from './engine.js?v=10';
+} from './engine.js?v=11';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -19,7 +19,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=10';
+} from './player.js?v=11';
 import {
   getApiKey,
   setApiKey,
@@ -27,7 +27,7 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=10';
+} from './load.js?v=11';
 
 // MARK: - State
 

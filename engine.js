@@ -294,8 +294,8 @@ export function detectReps(points, pattern = 'auto', clipDuration) {
   }
 
   const detected = isConcentricFirst
-    ? detectConcentricFirstReps(times, ys, vys, span, safeDur)
-    : detectEccentricFirstReps(times, ys, vys, span, safeDur);
+    ? detectConcentricFirstReps(points, times, ys, vys, span, safeDur)
+    : detectEccentricFirstReps(points, times, ys, vys, span, safeDur);
 
   return detected.length > 0 ? detected : [fallbackRep(safeDur, isConcentricFirst)];
 }
@@ -327,7 +327,150 @@ function lastIndexAtOrBefore(times, target) {
   return Math.max(0, times.length - 1);
 }
 
-function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
+/**
+ * Detects concentric lockout (end of the upward drive) from instantaneous bar speed rather than
+ * peak position alone:
+ *  - Uses median-3 filtered position (preserving sharp stops and sharp drop reversals without
+ *    smearing velocity across a wide regression window).
+ *  - Stops before any real descent (> 12 % drop from the running concentric top).
+ *  - Picks the first moment in the upper pull where forward bar speed drops into the stop band
+ *    (<= ~5 % of peak speed / noise floor) and no active upward drive follows before either a
+ *    >= 0.45 s still lockout hold or descent.
+ *  - Sub-frame interpolates the velocity crossing on 1-step midpoint speeds.
+ */
+export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = null } = {}) {
+  const n = points ? points.length : 0;
+  if (n < 4) return Math.max(onsetTime + 0.12, boundTime);
+  const times = points.map((pt) => pt.time);
+  const rawYs = points.map((pt) => (Number.isFinite(pt.y) ? pt.y : pt.smoothY));
+  const smoothYs = points.map((pt) => (Number.isFinite(pt.smoothY) ? pt.smoothY : pt.y));
+  const macroVs = points.map((pt) => pt.velocityNormY ?? 0);
+
+  const iOnset = firstIndexAtOrAfter(times, onsetTime);
+  const iBound = Math.max(iOnset + 1, lastIndexAtOrBefore(times, boundTime));
+  if (iBound - iOnset < 2) return Math.max(onsetTime + 0.12, times[iBound] ?? boundTime);
+
+  const dts = [];
+  for (let i = 1; i < n; i++) dts.push(Math.max(1e-4, times[i] - times[i - 1]));
+  dts.sort((a, b) => a - b);
+  const dtMed = dts[Math.floor(dts.length / 2)] || 0.05;
+
+  const yMed = median3Filter(rawYs);
+  const yTight = yMed.slice();
+  if (dtMed < 0.035) {
+    for (let i = 1; i < n - 1; i++) {
+      yTight[i] = 0.2 * yMed[i - 1] + 0.6 * yMed[i] + 0.2 * yMed[i + 1];
+    }
+  }
+
+  const vStep = new Float64Array(n - 1);
+  const tMid = new Float64Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    const dt = Math.max(1e-4, times[i + 1] - times[i]);
+    vStep[i] = (yTight[i + 1] - yTight[i]) / dt;
+    tMid[i] = 0.5 * (times[i] + times[i + 1]);
+  }
+
+  const kShort = Math.max(1, Math.round(0.085 / dtMed));
+  const kMed = Math.max(kShort + 1, Math.round(0.17 / dtMed));
+  const forwardVel = (i, span) => {
+    const j = Math.min(n - 1, i + span);
+    return j > i ? (yTight[j] - yTight[i]) / Math.max(1e-4, times[j] - times[i]) : 0;
+  };
+  const backwardVel = (i, span) => {
+    const j = Math.max(0, i - span);
+    return i > j ? (yTight[i] - yTight[j]) / Math.max(1e-4, times[i] - times[j]) : 0;
+  };
+
+  // Cap concentric window right at the apex if a real descent (> 12 % drop) begins.
+  const baseY = Math.min(yTight[iOnset], smoothYs[iOnset]);
+  let maxWindowY = baseY;
+  for (let i = iOnset; i <= iBound; i++) if (yTight[i] > maxWindowY) maxWindowY = yTight[i];
+  const windowRise = maxWindowY - baseY;
+  if (!(windowRise > 1e-4)) return Math.max(onsetTime + 0.12, times[iBound]);
+
+  let iConEnd = iBound;
+  let runTopY = baseY;
+  let runTopIdx = iOnset;
+  for (let i = iOnset; i <= iBound; i++) {
+    if (yTight[i] >= runTopY) {
+      runTopY = yTight[i];
+      runTopIdx = i;
+    } else if (
+      runTopY - baseY >= windowRise * 0.45
+      && runTopY - yTight[i] > Math.max((runTopY - baseY) * 0.12, 0.012)
+    ) {
+      iConEnd = runTopIdx;
+      break;
+    }
+  }
+  const conRise = Math.max(1e-4, yTight[iConEnd] - baseY, runTopY - baseY);
+
+  let peakV = 0;
+  for (let i = iOnset; i <= iConEnd; i++) {
+    const v = Math.max(macroVs[i], backwardVel(i, kShort));
+    if (v > peakV) peakV = v;
+  }
+  if (!(peakV > 1e-4)) return Math.max(onsetTime + 0.12, times[iConEnd]);
+
+  const diffs = [];
+  for (let i = 1; i < vStep.length; i++) diffs.push(Math.abs(vStep[i] - vStep[i - 1]) * 0.7071);
+  diffs.sort((a, b) => a - b);
+  const noiseV = diffs.length ? Math.min(peakV * 0.07, Math.max(0.003, diffs[Math.floor(diffs.length * 0.30)])) : 0.005;
+  const stopVel = Math.max(peakV * 0.05, noiseV * 1.6, 0.006);
+
+  const floorGateY = minTopY != null
+    ? Math.min(minTopY, baseY + conRise * 0.72)
+    : baseY + conRise * 0.68;
+
+  let lockIdx = iConEnd;
+  for (let k = iOnset + 1; k <= iConEnd; k++) {
+    if (yTight[k] < floorGateY) continue;
+    const vSh = forwardVel(k, kShort);
+    const vMd = forwardVel(k, kMed);
+    const stepHere = k < n - 1 ? vStep[k] : 0;
+    const arrested = vSh <= stopVel && (vMd <= stopVel * 1.15 || stepHere <= 0);
+    if (!arrested) continue;
+
+    const riseSoFar = Math.max(1e-4, yTight[k] - baseY);
+    let resumedDrive = false;
+    let holdStart = times[k];
+    for (let m = k + 1; m <= iConEnd; m++) {
+      const gain = yTight[m] - yTight[k];
+      const vM = forwardVel(m, kShort);
+      if (gain <= riseSoFar * 0.045 && Math.abs(vStep[m - 1]) <= Math.max(stopVel * 2.0, peakV * 0.12)) {
+        if (times[m] - holdStart >= 0.45) break;
+      } else {
+        holdStart = times[m];
+      }
+      if (gain > riseSoFar * 0.055 || (vM > Math.max(peakV * 0.15, stopVel * 2.5) && gain > riseSoFar * 0.025)) {
+        resumedDrive = true;
+        break;
+      }
+    }
+    if (!resumedDrive) {
+      lockIdx = k;
+      break;
+    }
+  }
+
+  let lockTime = times[lockIdx];
+  const jHi = Math.min(n - 2, lockIdx);
+  const jLo = Math.max(iOnset, lockIdx - 2);
+  for (let j = jHi; j > jLo; j--) {
+    const v0 = vStep[j - 1];
+    const v1 = vStep[j];
+    if (v0 > stopVel && v1 <= stopVel) {
+      const target = v1 < -stopVel ? 0 : Math.min(stopVel, v0 * 0.35);
+      const frac = Math.max(0, Math.min(1, (v0 - target) / Math.max(1e-9, v0 - v1)));
+      lockTime = tMid[j - 1] + (tMid[j] - tMid[j - 1]) * frac;
+      break;
+    }
+  }
+  return Math.max(onsetTime + 0.12, Math.min(boundTime, lockTime));
+}
+
+function detectEccentricFirstReps(points, times, ys, vys, totalSpan, clipDuration) {
   const n = ys.length;
   const minSep = 0.75;
   const promThresh = totalSpan * 0.30;
@@ -378,6 +521,25 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
     }
   }
   filtered.sort((a, b) => a.index - b.index);
+  // A sticking-point wiggle mid-ascent (or double-bounce at the bottom) creates a second local min
+  // without a real lockout + new descent in between: merge into the deeper bottom.
+  for (let changed = true; changed && filtered.length > 1;) {
+    changed = false;
+    for (let k = 0; k + 1 < filtered.length; k++) {
+      const b1 = filtered[k].index;
+      const b2 = filtered[k + 1].index;
+      let peakBetween = ys[b1];
+      for (let j = b1; j <= b2; j++) if (ys[j] > peakBetween) peakBetween = ys[j];
+      const refDepth = Math.max(filtered[k].prominence, filtered[k + 1].prominence);
+      if (peakBetween - ys[b1] < refDepth * 0.45 || peakBetween - ys[b2] < refDepth * 0.45) {
+        const keep = ys[b1] <= ys[b2] ? filtered[k] : filtered[k + 1];
+        keep.prominence = refDepth;
+        filtered.splice(k, 2, keep);
+        changed = true;
+        break;
+      }
+    }
+  }
 
   return filtered.map((item, ord) => {
     const bIdx = item.index;
@@ -457,21 +619,9 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       concentricOnset = interpolatedCrossingTime(times, vys, onsetIdx, onsetIdx + 1, onsetVelThresh * 0.5);
     }
 
-    // 5. Lockout: first moment after peakUpIdx reaching >= 95% of lockout height where upward speed settles
-    const lockVelThresh = Math.max(peakUpVel * 0.08, 0.008);
-    let lockoutIdx = bestTopIdx;
-    for (let j = peakUpIdx; j <= bestTopIdx; j++) {
-      const nearTop = postPeakY - ys[j] <= conSpan * 0.05;
-      if (nearTop && vys[j] <= lockVelThresh) {
-        lockoutIdx = j;
-        break;
-      }
-    }
-    let lockout = times[lockoutIdx];
-    if (lockoutIdx > peakUpIdx && vys[lockoutIdx - 1] > lockVelThresh && vys[lockoutIdx] <= lockVelThresh) {
-      lockout = interpolatedCrossingTime(times, vys, lockoutIdx - 1, lockoutIdx, lockVelThresh);
-    }
-    lockout = Math.max(lockout, concentricOnset + 0.12);
+    // 5. Lockout: bar-speed arrest at the top of the drive (immune to later J-hook racking or walk-in).
+    const minRecoveryTop = bottomY + Math.min(eccSpan * 0.78, fullPostSpan * 0.78);
+    const lockout = findConcentricLockout(points, concentricOnset, times[nextBound], { minTopY: minRecoveryTop });
 
     // 6. Rep Start (TOP / lockout right before eccentric descent — NEVER at the bottom!)
     let peakDownIdx = prePeakIdx;
@@ -519,14 +669,15 @@ function detectEccentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
   });
 }
 
-function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
+function detectConcentricFirstReps(points, times, ys, vys, totalSpan, clipDuration) {
   const n = ys.length;
   const minSep = 0.85;
   const promThresh = totalSpan * 0.32;
   const radius = Math.max(2, Math.floor(n / 36));
   const candidates = [];
 
-  for (let i = 1; i < n - 1; i++) {
+  // Include i = n - 1 so clips trimmed right at deadlift lockout never miss the top plateau.
+  for (let i = 1; i < n; i++) {
     const lo = Math.max(0, i - radius);
     const hi = Math.min(n - 1, i + radius);
     let isMax = true;
@@ -588,6 +739,7 @@ function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
   return filtered.map((item, ord) => {
     const peakIdx = item.index;
     const prevBound = ord > 0 ? Math.floor((filtered[ord - 1].index + peakIdx) / 2) : 0;
+    const nextBound = ord + 1 < filtered.length ? Math.floor((peakIdx + filtered[ord + 1].index) / 2) : n - 1;
 
     let floorIdx = prevBound;
     for (let j = prevBound; j <= peakIdx; j++) if (ys[j] < ys[floorIdx]) floorIdx = j;
@@ -618,18 +770,10 @@ function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       concentricOnset = interpolatedCrossingTime(times, vys, onsetIdx, onsetIdx + 1, liftThresh * 0.5);
     }
 
-    const lockThresh = Math.max(peakUpVel * 0.07, 0.012);
-    let lockoutIdx = peakIdx;
-    for (let k = peakUpIdx; k <= peakIdx; k++) {
-      if (ys[peakIdx] - ys[k] <= rise * 0.05 && vys[k] <= lockThresh) {
-        lockoutIdx = k;
-        break;
-      }
-    }
-
-    // Floor-start lifts begin when the plates break the floor (no slack-pull lead-in).
+    // Floor-start lifts begin when the plates break the floor (no slack-pull lead-in),
+    // and end when upward bar speed arrests at lockout.
     const repStart = concentricOnset;
-    const lockout = Math.max(times[lockoutIdx], concentricOnset + 0.12);
+    const lockout = findConcentricLockout(points, concentricOnset, times[nextBound]);
     return {
       index: ord,
       title: `Rep ${ord + 1}`,
@@ -673,7 +817,7 @@ function measuredRise(points, t0, t1) {
  *    Slack pulls are deliberately ignored: lift-off is the only point that lines up reliably.
  *  - lockout = bar arrives at the top and stops.
  */
-function refineFloorStartRep(markers, points, lowerLimit, clipDuration) {
+function refineFloorStartRep(markers, points, lowerLimit, upperLimit, clipDuration) {
   const n = points.length;
   if (n < 8) return markers;
   const times = points.map((p) => p.time);
@@ -681,7 +825,7 @@ function refineFloorStartRep(markers, points, lowerLimit, clipDuration) {
   const vs = points.map((p) => p.velocityNormY);
 
   const w0 = Math.max(lowerLimit, markers.concentricOnset - 2.0);
-  const w1 = Math.min(clipDuration, markers.lockout + 0.6);
+  const w1 = Math.min(upperLimit, markers.lockout + 2.0);
   const i0 = firstIndexAtOrAfter(times, w0);
   const i1 = lastIndexAtOrBefore(times, w1);
   if (i1 - i0 < 6) return markers;
@@ -721,17 +865,8 @@ function refineFloorStartRep(markers, points, lowerLimit, clipDuration) {
     }
   }
 
-  // Lockout: first sample at (≈) the top with the bar nearly stopped.
-  let lockIdx = T;
-  for (let k = P; k <= T; k++) {
-    if (ys[T] - ys[k] <= rise * 0.04 && vs[k] <= peakV * 0.12) { lockIdx = k; break; }
-  }
-  if (lockIdx === T) {
-    for (let k = P; k <= T; k++) {
-      if (ys[T] - ys[k] <= rise * 0.03) { lockIdx = k; break; }
-    }
-  }
-  const lockout = Math.max(times[lockIdx], onset + 0.2);
+  // Lockout: instant upward bar speed finishes the pull (immune to post-lockout holds/shrugs/drops).
+  const lockout = Math.max(findConcentricLockout(points, onset, w1), onset + 0.2);
   if (!(onset < lockout - 0.15)) return markers;
 
   return clampMarkers({ repStart: onset, concentricOnset: onset, lockout }, clipDuration);
@@ -785,7 +920,9 @@ export function refineFloorStartReps(reps, points, clipDuration) {
   const out = [];
   let lowerLimit = 0;
   kept.forEach((r, ord) => {
-    const refined = refineFloorStartRep(r.markers, points, lowerLimit, clipDuration);
+    const nextOnset = ord + 1 < kept.length ? kept[ord + 1].markers.concentricOnset - 0.1 : clipDuration;
+    const upperLimit = Math.max(r.markers.lockout + 0.2, Math.min(clipDuration, nextOnset));
+    const refined = refineFloorStartRep(r.markers, points, lowerLimit, upperLimit, clipDuration);
     out.push({ ...r, index: ord, title: `Rep ${ord + 1}`, markers: refined });
     lowerLimit = refined.lockout + 0.1;
   });
@@ -1589,7 +1726,9 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
     const fm = flowReps[primaryRepIndex(flowReps)].markers;
     const rm = rigidReps[primaryRepIndex(rigidReps)].markers;
     const agree = rigidReps.length === flowReps.length
-      && ['repStart', 'concentricOnset', 'lockout'].every((k) => Math.abs(fm[k] - rm[k]) <= 0.25);
+      && Math.abs(fm.repStart - rm.repStart) <= 0.25
+      && Math.abs(fm.concentricOnset - rm.concentricOnset) <= 0.25
+      && Math.abs(fm.lockout - rm.lockout) <= 0.65;
     if (agree) {
       repSignal = rigidResult.points;
       reps = rigidReps;
@@ -1867,30 +2006,48 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
   const yIntegrated = new Float64Array(n);
   yIntegrated[0] = 0;
 
+  const shifts = new Array(n).fill(null);
+  const actives = [];
   for (let f = 1; f < n; f++) {
     // Horizontal-edge moving pixels only (barbell shaft & plate rims; not rack posts or torso).
     const res = frameVerticalShift(frames[f - 1], frames[f], w, h, maxShift);
+    shifts[f] = res;
+    if (res) actives.push(res.active);
+  }
+  actives.sort((a, b) => a - b);
+  const p90Active = actives.length ? actives[Math.floor(actives.length * 0.9)] : 0;
+  const refActive = Math.max(12, p90Active * 0.12);
+
+  for (let f = 1; f < n; f++) {
+    const res = shifts[f];
     if (!res) {
       yIntegrated[f] = yIntegrated[f - 1];
       continue;
     }
-    // Moving UP in image corresponds to negative shift -> positive upward dy!
-    const dyNorm = -res.shift / Math.max(1, h);
+    // Suppress tiny isolated motion (head nod, strap swing, background person) once the bar &
+    // plates have stopped moving at lockout.
+    const wAct = Math.min(1, Math.max(0, (res.active - refActive * 0.35) / Math.max(1, refActive * 0.65)));
+    const dyNorm = (-res.shift / Math.max(1, h)) * wAct;
     yIntegrated[f] = yIntegrated[f - 1] + dyNorm;
   }
 
-  // Gentle linear drift removal only when clip begins and ends near rest height (typical single rep)
+  // Motion-weighted drift removal when the clip returns near its starting level: distributes any
+  // small integration residual only across moving frames (|dy|), never tilting motionless holds!
   const totalDrift = yIntegrated[n - 1] - yIntegrated[0];
-  let minRaw = Infinity, maxRaw = -Infinity;
+  let minRaw = Infinity, maxRaw = -Infinity, pathLen = 0;
   for (let i = 0; i < n; i++) {
     if (yIntegrated[i] < minRaw) minRaw = yIntegrated[i];
     if (yIntegrated[i] > maxRaw) maxRaw = yIntegrated[i];
+    if (i > 0) pathLen += Math.abs(yIntegrated[i] - yIntegrated[i - 1]);
   }
   const rawSpan = Math.max(1e-4, maxRaw - minRaw);
   const detrended = new Float64Array(n);
-  const applyDetrend = Math.abs(totalDrift) < rawSpan * 0.45;
-  for (let i = 0; i < n; i++) {
-    detrended[i] = yIntegrated[i] - (applyDetrend ? totalDrift * (i / Math.max(1, n - 1)) : 0);
+  const applyDetrend = Math.abs(totalDrift) < rawSpan * 0.40 && pathLen > 1e-5;
+  let cumMove = 0;
+  detrended[0] = yIntegrated[0];
+  for (let i = 1; i < n; i++) {
+    cumMove += Math.abs(yIntegrated[i] - yIntegrated[i - 1]);
+    detrended[i] = yIntegrated[i] - (applyDetrend ? totalDrift * (cumMove / pathLen) : 0);
   }
 
   let minY = Infinity, maxY = -Infinity;
