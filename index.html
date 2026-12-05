@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <main class="app-shell">
@@ -171,7 +171,11 @@
           <input id="anchorSlider" type="range" min="5" max="10" step="0.5" value="8" aria-label="Rep A RPE" />
           <strong id="anchorValue" class="mono">8.0</strong>
         </div>
-        <p class="sheet-note small">We keep the measured speed difference and shift both estimates to match.</p>
+        <p class="sheet-note small">Shifts both estimates while keeping the measured speed difference, and remembers your calibration for future lifts.</p>
+        <div id="savedCalRow" class="saved-cal hidden">
+          <span id="savedCalLabel">Calibrated to you</span>
+          <button id="resetCalBtn" class="link-btn" type="button">Reset</button>
+        </div>
       </div>
     </div>
   </div>
@@ -191,6 +195,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=4"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

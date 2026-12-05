@@ -252,6 +252,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .anchor-row { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .anchor-row input[type='range'] { flex: 1; accent-color: var(--a); }
 .anchor-row strong { min-width: 34px; text-align: right; color: var(--a); font-size: 16px; }
+.saved-cal { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+.link-btn { color: var(--a); font-weight: 600; font-size: 12.5px; padding: 2px 4px; }
 
 .progress { height: 6px; border-radius: 6px; background: var(--line); overflow: hidden; margin: 14px 0 6px; }
 .progress span { display: block; height: 100%; width: 0; background: var(--a); transition: width .2s; }

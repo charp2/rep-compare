@@ -8,7 +8,7 @@ import {
   analyzeVideoAuto,
   autoCalibratePlate,
   seekVideoOnce,
-} from './engine.js?v=4';
+} from './engine.js?v=5';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -16,7 +16,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=4';
+} from './player.js?v=5';
 
 // MARK: - State
 
@@ -38,11 +38,40 @@ const state = {
   layout: 'side',
   showPath: true,
   anchorRPE: null,
+  preAnchorOffset: undefined,
   timeline: null,
   jobs: { a: 0, b: 0 },
   exportBlob: null,
   exportExt: 'mp4',
 };
+
+function offsetKey(profileId) { return `rc_rpe_offset_${profileId}`; }
+
+function loadSavedOffset(profileId) {
+  try {
+    const raw = localStorage.getItem(offsetKey(profileId));
+    if (raw == null) return null;
+    const val = parseFloat(raw);
+    return Number.isFinite(val) ? Math.max(-3, Math.min(3, val)) : null;
+  } catch { return null; }
+}
+
+function saveSavedOffset(profileId, offset) {
+  try {
+    if (offset == null || !Number.isFinite(offset)) {
+      localStorage.removeItem(offsetKey(profileId));
+    } else {
+      const clamped = Math.max(-3, Math.min(3, Math.round(offset * 100) / 100));
+      localStorage.setItem(offsetKey(profileId), String(clamped));
+    }
+  } catch { /* ignore private-mode storage errors */ }
+}
+
+function currentComparison(anchorOverride = state.anchorRPE) {
+  const base = compareMetrics(state.clipA, state.clipB, null, 0);
+  const saved = loadSavedOffset(base.profile.id);
+  return compareMetrics(state.clipA, state.clipB, anchorOverride, saved ?? 0);
+}
 
 const $ = (id) => document.getElementById(id);
 const clock = new MasterClock((t, playing) => render(t, playing));
@@ -289,6 +318,7 @@ function enterCompare() {
   setLayout(portrait ? 'side' : 'stack');
   state.mode = 'concentricOnset';
   state.anchorRPE = null;
+  state.preAnchorOffset = undefined;
   $('anchorToggle').checked = false;
   $('anchorRow').classList.add('hidden');
   renderModeBar();
@@ -364,14 +394,43 @@ function initCompare() {
   document.querySelectorAll('.sheet').forEach((s) => s.addEventListener('click', (e) => { if (e.target === s) closeSheet(s.id); }));
 
   $('anchorToggle').addEventListener('change', (e) => {
-    state.anchorRPE = e.target.checked ? parseFloat($('anchorSlider').value) : null;
+    if (!state.clipA || !state.clipB) return;
+    const cmp = currentComparison(null);
+    if (e.target.checked) {
+      state.preAnchorOffset = loadSavedOffset(cmp.profile.id);
+      const initial = Math.max(5, Math.min(10, Math.round(cmp.resolvedRPEA * 2) / 2));
+      $('anchorSlider').value = String(initial);
+      $('anchorValue').textContent = initial.toFixed(1);
+      state.anchorRPE = initial;
+      saveSavedOffset(cmp.profile.id, initial - cmp.rawRPEA);
+    } else {
+      state.anchorRPE = null;
+      if (state.preAnchorOffset !== undefined) {
+        saveSavedOffset(cmp.profile.id, state.preAnchorOffset);
+        state.preAnchorOffset = undefined;
+      }
+    }
     $('anchorRow').classList.toggle('hidden', !e.target.checked);
     updateStats();
     refreshInsights();
   });
   $('anchorSlider').addEventListener('input', (e) => {
+    if (!state.clipA || !state.clipB) return;
     state.anchorRPE = parseFloat(e.target.value);
     $('anchorValue').textContent = state.anchorRPE.toFixed(1);
+    const cmp = currentComparison(state.anchorRPE);
+    saveSavedOffset(cmp.profile.id, cmp.appliedOffset);
+    updateStats();
+    refreshInsights();
+  });
+  $('resetCalBtn').addEventListener('click', () => {
+    if (!state.clipA || !state.clipB) return;
+    const cmp = currentComparison(null);
+    saveSavedOffset(cmp.profile.id, null);
+    state.anchorRPE = null;
+    state.preAnchorOffset = undefined;
+    $('anchorToggle').checked = false;
+    $('anchorRow').classList.add('hidden');
     updateStats();
     refreshInsights();
   });
@@ -521,7 +580,7 @@ function speedText(m) {
 
 function updateStats() {
   if (!state.clipA || !state.clipB) return;
-  const cmp = compareMetrics(state.clipA, state.clipB, state.anchorRPE);
+  const cmp = currentComparison();
   const { metricsA: mA, metricsB: mB } = cmp;
   $('rpeA').textContent = cmp.resolvedRPEA.toFixed(1);
   $('rpeB').textContent = cmp.resolvedRPEB.toFixed(1);
@@ -539,7 +598,7 @@ function updateStats() {
 
 function refreshInsights() {
   if (!state.clipA || !state.clipB || $('insightsSheet').classList.contains('hidden')) return;
-  const cmp = compareMetrics(state.clipA, state.clipB, state.anchorRPE);
+  const cmp = currentComparison();
   const { metricsA: mA, metricsB: mB } = cmp;
   const d = cmp.deltaRPE;
   $('insightHeadline').textContent = Math.abs(d) < 0.25
@@ -552,9 +611,20 @@ function refreshInsights() {
   } else {
     notes.push('A full 450 mm plate wasn\u2019t visible in both clips, so speed is estimated from rep timing.');
   }
-  notes.push(`RPE is estimated from mean drive speed with a ${cmp.profile.label} velocity profile${cmp.isAnchored ? ', calibrated to your Rep A RPE' : ''}.`);
+  const calSuffix = cmp.isAnchored
+    ? ', calibrated to your Rep A RPE'
+    : (cmp.isPersonalized ? ', personalized to you' : '');
+  notes.push(`RPE is estimated from mean drive speed with a trained ${cmp.profile.label} velocity profile${calSuffix}.`);
   $('insightNote').textContent = notes.join(' ');
   $('chartTitle').textContent = cmp.bothMetric ? 'Bar speed through the drive (m/s)' : 'Relative bar speed through the drive';
+
+  const saved = loadSavedOffset(cmp.profile.id);
+  const showSaved = saved != null && Math.abs(saved) >= 0.05 && !cmp.isAnchored;
+  $('savedCalRow').classList.toggle('hidden', !showSaved);
+  if (showSaved) {
+    const sign = saved > 0 ? '+' : '−';
+    $('savedCalLabel').textContent = `Calibrated to you (${sign}${Math.abs(saved).toFixed(1)} RPE on ${cmp.profile.label})`;
+  }
 
   const fmtV = (v) => (v != null ? `${v.toFixed(2)} m/s` : '—');
   const rows = [
@@ -696,7 +766,7 @@ function compositeSize() {
 
 function renderComposite(ctx, W, H, t) {
   const s = state.timeline.sample(t);
-  const cmp = compareMetrics(state.clipA, state.clipB, state.anchorRPE);
+  const cmp = currentComparison();
   ctx.fillStyle = '#0B0D11';
   ctx.fillRect(0, 0, W, H);
   const footer = 150;

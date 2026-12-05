@@ -20,15 +20,17 @@ export const MOTION_PATTERNS = {
 };
 
 /**
- * Velocity → RPE profiles (mean concentric velocity at RPE 10 = MVT, and m/s per RPE point).
- * Picked internally from the detected pattern and, when the plate is measured, the bar's ROM.
+ * Velocity → RPE profiles using mean concentric velocity (MCV) at RPE 10 (mvt) and m/s per RPE
+ * point (perRPE). Calibrated to trained-lifter MCV data (Helms et al. 2017: 1RM MCV ~0.10–0.14 m/s
+ * bench, ~0.23–0.25 m/s squat, ~0.14 m/s deadlift) rather than novice/MPV tables, which run
+ * ~0.05 m/s faster and overestimate RPE on experienced lifters.
  * `typicalROM` is only used to estimate speed from rep timing when no plate could be measured.
  */
 export const RPE_PROFILES = {
-  pressShortROM: { id: 'pressShortROM', label: 'bench-style', mvt: 0.17, perRPE: 0.05, typicalROM: 0.40 },
-  squatLongROM: { id: 'squatLongROM', label: 'squat-style', mvt: 0.30, perRPE: 0.07, typicalROM: 0.60 },
-  eccentricGeneric: { id: 'eccentricGeneric', label: 'descent-first', mvt: 0.22, perRPE: 0.06, typicalROM: 0.45 },
-  pullFromFloor: { id: 'pullFromFloor', label: 'pull-style', mvt: 0.17, perRPE: 0.05, typicalROM: 0.55 },
+  pressShortROM: { id: 'pressShortROM', label: 'bench-style', mvt: 0.12, perRPE: 0.06, typicalROM: 0.40 },
+  squatLongROM: { id: 'squatLongROM', label: 'squat-style', mvt: 0.25, perRPE: 0.07, typicalROM: 0.60 },
+  eccentricGeneric: { id: 'eccentricGeneric', label: 'descent-first', mvt: 0.18, perRPE: 0.06, typicalROM: 0.45 },
+  pullFromFloor: { id: 'pullFromFloor', label: 'pull-style', mvt: 0.14, perRPE: 0.05, typicalROM: 0.55 },
 };
 
 export const ALIGNMENT_MODES = [
@@ -837,10 +839,11 @@ export function computeClipMetrics(clip) {
 }
 
 /**
- * Compares both reps. If the user tells us Rep A's actual RPE, both estimates shift by the same
- * offset (keeps the measured difference, removes the population-model bias).
+ * Compares both reps. If the user tells us Rep A's actual RPE (or has a saved personal offset
+ * for this lift profile), both estimates shift by the same offset — preserving the measured speed
+ * difference while removing individual velocity-profile bias.
  */
-export function compareMetrics(clipA, clipB, anchorClipARPE = null) {
+export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffset = 0) {
   const mA = computeClipMetrics(clipA);
   const mB = computeClipMetrics(clipB);
 
@@ -849,14 +852,15 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null) {
   const bothMetric = mA.isMetricCalibrated && mB.isMetricCalibrated;
   const speedA = bothMetric ? mA.meanConcentricVelocity : sharedProfile.typicalROM / mA.concentricDuration;
   const speedB = bothMetric ? mB.meanConcentricVelocity : sharedProfile.typicalROM / mB.concentricDuration;
-  let rpeA = clampRPE(10.0 - (speedA - sharedProfile.mvt) / sharedProfile.perRPE);
-  let rpeB = clampRPE(10.0 - (speedB - sharedProfile.mvt) / sharedProfile.perRPE);
+  const rawRPEA = 10.0 - (speedA - sharedProfile.mvt) / sharedProfile.perRPE;
+  const rawRPEB = 10.0 - (speedB - sharedProfile.mvt) / sharedProfile.perRPE;
   const isAnchored = anchorClipARPE != null;
-  if (isAnchored) {
-    const offset = anchorClipARPE - rpeA;
-    rpeA = clampRPE(anchorClipARPE);
-    rpeB = clampRPE(rpeB + offset);
-  }
+  const appliedOffset = isAnchored
+    ? anchorClipARPE - rawRPEA
+    : (Number.isFinite(personalOffset) ? personalOffset : 0);
+  const isPersonalized = !isAnchored && Math.abs(appliedOffset) >= 0.05;
+  const rpeA = isAnchored ? clampRPE(anchorClipARPE) : clampRPE(rawRPEA + appliedOffset);
+  const rpeB = clampRPE(rawRPEB + appliedOffset);
 
   const concentricDurationDelta = mB.concentricDuration - mA.concentricDuration;
   // Positive => B's concentric was faster than A's
@@ -870,10 +874,14 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null) {
     concentricDurationDelta,
     durationSpeedChangePct,
     meanVelocityDelta,
+    rawRPEA,
+    rawRPEB,
+    appliedOffset,
     resolvedRPEA: rpeA,
     resolvedRPEB: rpeB,
     deltaRPE: Math.round((rpeB - rpeA) * 10) / 10,
     isAnchored,
+    isPersonalized,
     profile: sharedProfile,
   };
 }
