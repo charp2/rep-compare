@@ -600,7 +600,8 @@ function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
       }
     }
 
-    const repStart = Math.max(0, concentricOnset - 0.12);
+    // Floor-start lifts begin when the plates break the floor (no slack-pull lead-in).
+    const repStart = concentricOnset;
     const lockout = Math.max(times[lockoutIdx], concentricOnset + 0.12);
     return {
       index: ord,
@@ -613,37 +614,12 @@ function detectConcentricFirstReps(times, ys, vys, totalSpan, clipDuration) {
 
 function fallbackRep(duration, isConcentricFirst) {
   const markers = isConcentricFirst
-    ? { repStart: duration * 0.18, concentricOnset: duration * 0.24, lockout: duration * 0.78 }
+    ? { repStart: duration * 0.24, concentricOnset: duration * 0.24, lockout: duration * 0.78 }
     : { repStart: duration * 0.15, concentricOnset: duration * 0.50, lockout: duration * 0.85 };
   return { index: 0, title: 'Rep 1', prominence: 0, markers };
 }
 
 // MARK: - Floor-start (deadlift-style) refinement against the measured bar signal
-
-/**
- * Per-frame motion energy: fraction of sampled pixels that changed noticeably since the previous
- * frame. Used to find the lifter's last still moment before the slack pull.
- */
-export function computeMotionEnergy(frames, w, h) {
-  const n = frames.length;
-  const out = new Float32Array(n);
-  for (let f = 1; f < n; f++) {
-    const a = frames[f - 1];
-    const b = frames[f];
-    let moved = 0;
-    let total = 0;
-    for (let y = 2; y < h - 2; y += 2) {
-      const row = y * w;
-      for (let x = 2; x < w - 2; x += 2) {
-        total++;
-        if (Math.abs(b[row + x] - a[row + x]) > 11) moved++;
-      }
-    }
-    out[f] = total ? moved / total : 0;
-  }
-  out[0] = n > 1 ? out[1] : 0;
-  return out;
-}
 
 /** Rise of the measured signal inside a rep window (used to reject reps the bar never made). */
 function measuredRise(points, t0, t1) {
@@ -663,14 +639,14 @@ function measuredRise(points, t0, t1) {
 
 /**
  * Re-derives one floor-start rep's markers from the signal the speed is measured on:
- *  - concentricOnset = bar leaves the floor: walk BACK from the fastest moment of the pull to the
- *    last low-speed, near-floor sample, then to the foot of the speed ramp. (The old forward walk
- *    could stop at a setup wobble long before the pull.)
+ *  - concentricOnset = repStart = the moment the plates break the floor. Walk BACK from the
+ *    fastest moment of the pull to the last low-speed, near-floor sample (so setup wobbles and a
+ *    knee-height stall can't be mistaken for lift-off), take the bar's resting level there, then
+ *    find the first instant the bar is clearly (2 % of the pull height) above it.
+ *    Slack pulls are deliberately ignored: lift-off is the only point that lines up reliably.
  *  - lockout = bar arrives at the top and stops.
- *  - repStart = slack pull: the end of the lifter's last still moment before lift-off (motion
- *    energy), searched up to 1.2 s back; defaults to 0.6 s when they never pause.
  */
-function refineFloorStartRep(markers, points, energy, energyTimes, lowerLimit, clipDuration) {
+function refineFloorStartRep(markers, points, lowerLimit, clipDuration) {
   const n = points.length;
   if (n < 8) return markers;
   const times = points.map((p) => p.time);
@@ -698,17 +674,24 @@ function refineFloorStartRep(markers, points, energy, energyTimes, lowerLimit, c
   const rise = ys[T] - ys[F];
   if (!(rise > 0)) return markers;
 
-  // Onset: walk back while the bar is still clearly moving OR clearly off the floor
-  // (a slow knee-height grind must not be mistaken for lift-off).
+  // Last moment the bar is resting on the floor: walk back while it is still clearly moving OR
+  // clearly off the floor (a slow knee-height grind must not be mistaken for lift-off).
   const thr = peakV * 0.10;
   let j = P;
   while (j > i0 && (vs[j] > thr || ys[j] - ys[F] > rise * 0.25)) j--;
-  // ... then down to the foot of the speed ramp (max 0.3 s further).
-  const footLimit = times[j] - 0.3;
-  while (j > i0 && times[j - 1] >= footLimit && vs[j - 1] < vs[j] && vs[j] > peakV * 0.025) j--;
+  // Resting level = the bar's height over the ~0.25 s before that moment (median → robust).
+  const restVals = [];
+  for (let k = j; k >= i0 && times[k] >= times[j] - 0.25; k--) restVals.push(ys[k]);
+  restVals.sort((a, b) => a - b);
+  const restY = restVals.length ? restVals[Math.floor(restVals.length / 2)] : ys[j];
+  // Plates break the floor: first instant the bar is clearly above its resting level.
+  const breakY = restY + rise * 0.02;
   let onset = times[j];
-  if (j + 1 < n && vs[j] < peakV * 0.025 && vs[j + 1] >= peakV * 0.025) {
-    onset = interpolatedCrossingTime(times, vs, j, j + 1, peakV * 0.025);
+  for (let k = Math.max(i0, j - 3); k < P; k++) {
+    if (ys[k] < breakY && ys[k + 1] >= breakY) {
+      onset = interpolatedCrossingTime(times, ys, k, k + 1, breakY);
+      break;
+    }
   }
 
   // Lockout: first sample at (≈) the top with the bar nearly stopped.
@@ -724,40 +707,14 @@ function refineFloorStartRep(markers, points, energy, energyTimes, lowerLimit, c
   const lockout = Math.max(times[lockIdx], onset + 0.2);
   if (!(onset < lockout - 0.15)) return markers;
 
-  // Slack pull start from motion energy.
-  let repStart = Math.max(lowerLimit, onset - 0.6);
-  if (energy && energyTimes && energy.length === energyTimes.length && energy.length > 4) {
-    const eAt = (t0, t1) => {
-      const vals = [];
-      for (let k = 0; k < energyTimes.length; k++) if (energyTimes[k] >= t0 && energyTimes[k] <= t1) vals.push(energy[k]);
-      return vals;
-    };
-    const pullE = eAt(onset, Math.min(lockout, onset + 0.6)).sort((a, b) => a - b);
-    const ref = pullE.length ? pullE[Math.floor(pullE.length / 2)] : 0;
-    const stillThr = Math.max(0.004, ref * 0.3);
-    const searchFrom = onset - 0.2;
-    const searchTo = Math.max(lowerLimit, onset - 1.2);
-    let found = null;
-    for (let k = energyTimes.length - 1; k >= 1; k--) {
-      const t = energyTimes[k];
-      if (t > searchFrom) continue;
-      if (t < searchTo) break;
-      if (energy[k] <= stillThr && energy[k - 1] <= stillThr * 1.25) { found = t; break; }
-    }
-    if (found != null) repStart = Math.max(lowerLimit, found);
-    else repStart = Math.max(lowerLimit, onset - 0.6);
-  }
-  repStart = Math.min(repStart, onset - 0.15);
-  repStart = Math.max(0, repStart);
-
-  return clampMarkers({ repStart, concentricOnset: onset, lockout }, clipDuration);
+  return clampMarkers({ repStart: onset, concentricOnset: onset, lockout }, clipDuration);
 }
 
 /**
  * Floor-start lifts: refine every rep against the measured bar signal and drop "reps" the bar
  * never actually made (setup motion, walking in) when a real rep exists in the same clip.
  */
-export function refineFloorStartReps(reps, points, energy, energyTimes, clipDuration) {
+export function refineFloorStartReps(reps, points, clipDuration) {
   if (!reps || reps.length === 0 || !points || points.length < 8) return reps;
   const yRange = (t0, t1, fn) => {
     let v = null;
@@ -801,7 +758,7 @@ export function refineFloorStartReps(reps, points, energy, energyTimes, clipDura
   const out = [];
   let lowerLimit = 0;
   kept.forEach((r, ord) => {
-    const refined = refineFloorStartRep(r.markers, points, energy, energyTimes, lowerLimit, clipDuration);
+    const refined = refineFloorStartRep(r.markers, points, lowerLimit, clipDuration);
     out.push({ ...r, index: ord, title: `Rep ${ord + 1}`, markers: refined });
     lowerLimit = refined.lockout + 0.1;
   });
@@ -811,8 +768,8 @@ export function refineFloorStartReps(reps, points, energy, energyTimes, clipDura
 // MARK: - Unified Alignment Engine (All 5 Modes Share `getRepAnchors`)
 
 /**
- * Every mode plays EACH rep in full — from its rep start (top of the descent for bench/squat, the
- * slack pull for deadlifts) to lockout. The modes differ only in which instant both clips share:
+ * Every mode plays EACH rep in full — from its rep start (top of the descent for bench/squat; the
+ * moment the plates break the floor for deadlifts, so no descent or slack pull) to lockout. The modes differ only in which instant both clips share:
  *   Drive   → the moment each bar starts driving up (bottom / lift-off)
  *   Start   → rep start
  *   Lockout → lockout
@@ -827,8 +784,8 @@ export function buildTimeline(clipA, clipB, mode, manualOffsetB = 0) {
   let timeline;
 
   if (mode === 'phaseNormalized') {
-    // 0% = rep start, 100% = lockout. Bench/squat: 50% = bottom (equal halves). Floor-start lifts:
-    // slack-pull segment proportional to its real length, then the pull.
+    // 0% = rep start, 100% = lockout. Bench/squat: 50% = bottom (equal halves). Floor-start lifts
+    // start at lift-off, so the whole warp is the pull.
     const hasEcc = a.eccDuration >= 0.06 && b.eccDuration >= 0.06;
     const avgCon = Math.max(0.50, 0.5 * (a.conDuration + b.conDuration));
     const rawAvgEcc = 0.5 * (a.eccDuration + b.eccDuration);
@@ -937,7 +894,7 @@ function sampleTimeline(tl, masterTime) {
   } else {
     if (tl.hasEcc && m <= tl.phaseMidMaster) {
       const seg = Math.max(0.05, tl.phaseMidMaster);
-      const u = m / seg; // 0..1 across descent / slack pull
+      const u = m / seg; // 0..1 across descent
       rawA = a.start + u * a.eccDuration;
       rawB = b.start + u * b.eccDuration;
       rateA = a.eccDuration / seg;
@@ -1305,12 +1262,11 @@ export async function analyzeVideoAuto(video, onProgress) {
       reps = rigidReps;
     }
   }
-  // Floor-start lifts (deadlifts, cleans…): lift-off, lockout and the slack pull are re-read from
-  // the signal the bar speed is measured on, so drive timing and m/s always describe the same
-  // motion, and setup wobbles can't be taken for the start of the pull.
+  // Floor-start lifts (deadlifts, cleans…): lift-off (plates break the floor) and lockout are
+  // re-read from the signal the bar speed is measured on, so drive timing and m/s always describe
+  // the same motion, and setup wobbles can't be taken for the start of the pull.
   if (motionPattern === 'concentricFirst') {
-    const energy = computeMotionEnergy(frames, w, h);
-    reps = refineFloorStartReps(reps, chosenPoints, Array.from(energy), times.slice(), duration);
+    reps = refineFloorStartReps(reps, chosenPoints, duration);
   }
   const idx = primaryRepIndex(reps);
   if (onProgress) onProgress(1.0);

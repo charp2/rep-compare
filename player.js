@@ -9,7 +9,7 @@
  * and time-warped Phase mode — with zero seeking during playback.
  */
 
-import { captureFrameGrid, interpolatePoint } from './engine.js?v=6';
+import { captureFrameGrid, interpolatePoint } from './engine.js?v=8';
 
 const TOTAL_BUDGET_BYTES = 200 * 1024 * 1024; // both clips together
 const MAX_LONG_SIDE = 720;
