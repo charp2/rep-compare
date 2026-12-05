@@ -13,13 +13,15 @@ Free, zero-login, 100% on-device. **Pick two lift videos — that's it.** RepCom
 - **Movement pattern:** bench/squat style (down first) vs. deadlift style (up first) is read from the motion — no lift picker.
 - **Rep finding:** start of descent, bottom/turnaround, and lockout are detected per rep (multi-rep clips get a small rep switcher).
 - **Bar speed in m/s:** the 450 mm plate is located by computer vision (ellipse fit on moving edges) and used as the scale. If no plate can be measured in both clips, the app compares drive times instead and says so.
-- **RPE:** estimated from mean drive speed with a velocity profile chosen from range of motion. Optional: enter Rep A's real RPE to calibrate both.
+- **RPE:** estimated from mean drive speed with a velocity profile chosen from range of motion. Optional: enter Rep A's real RPE to calibrate both (remembered for future lifts).
+- **Estimated max (e1RM):** load ÷ %1RM from the RTS RPE chart for one rep at the estimated RPE. The load is read from the plates by Google Gemini (lb plates and colour-coded kg plates, bar and collars) — opt-in: paste a free Gemini API key once in the details sheet. Two still frames per video are sent to Google; the key stays on the device. You can always type or correct the weight with a tap.
 
 ## Sync modes (one tap, Drive is the default)
 - **Drive:** both reps start the drive together in real time — the harder rep visibly grinds. Best for RPE.
-- **Start:** both descents start together (tempo).
+- **Start:** both descents start together (tempo). Deadlifts start exactly when the plates leave the floor (no slack pull, no descent).
 - **Lockout:** both finish together.
 - **Phase:** time-warped so start → bottom → lockout line up (form & bar path).
 
 ## Playback
+Every rep plays in full from start to lockout in every mode; the faster rep holds on its first/last frame while the other finishes.
 Each rep window is decoded once into memory and both clips are drawn from a single clock, so loops are seamless, both clips stay frame-locked, and slow motion and scrubbing are instant. No `<video>` seeking happens during playback.

@@ -33,6 +33,33 @@ export const RPE_PROFILES = {
   pullFromFloor: { id: 'pullFromFloor', label: 'pull-style', mvt: 0.14, perRPE: 0.05, typicalROM: 0.55 },
 };
 
+/**
+ * RTS / Tuchscherer RPE chart (as used by Helms et al.): %1RM for a single rep at RPE 5–10 in
+ * half-point steps. A rep at RPE r with load L implies 1RM ≈ L / pct(r).
+ */
+export const RTS_PCT_1REP = [
+  [5, 83.7], [5.5, 85.0], [6, 86.3], [6.5, 87.8], [7, 89.2], [7.5, 90.7],
+  [8, 92.2], [8.5, 93.9], [9, 95.5], [9.5, 97.8], [10, 100],
+];
+
+export function rtsPercentForRPE(rpe) {
+  const r = Math.max(5, Math.min(10, Number(rpe) || 0));
+  for (let i = 1; i < RTS_PCT_1REP.length; i++) {
+    const [r1, p1] = RTS_PCT_1REP[i];
+    if (r <= r1) {
+      const [r0, p0] = RTS_PCT_1REP[i - 1];
+      return p0 + ((r - r0) / (r1 - r0)) * (p1 - p0);
+    }
+  }
+  return 100;
+}
+
+/** Estimated 1RM (same unit as `load`) from one rep's load and RPE. Null when load is unknown. */
+export function estimateOneRepMax(load, rpe) {
+  if (!(load > 0) || !Number.isFinite(rpe)) return null;
+  return load / (rtsPercentForRPE(rpe) / 100);
+}
+
 export const ALIGNMENT_MODES = [
   {
     id: 'concentricOnset',

@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=8" />
+  <link rel="stylesheet" href="./styles.css?v=9" />
 </head>
 <body>
   <main class="app-shell">
@@ -53,7 +53,7 @@
       <button id="sameVideoBtn" class="text-link hidden" type="button"></button>
       <p id="setupError" class="setup-error hidden" role="alert"></p>
 
-      <p class="setup-foot">Everything runs on your phone. Nothing is uploaded.</p>
+      <p id="setupFoot" class="setup-foot">Everything runs on your phone. Nothing is uploaded.</p>
 
       <div id="pwaHint" class="pwa-hint hidden">
         <span>Tip: in Safari tap Share → <strong>Add to Home Screen</strong> for full-screen.</span>
@@ -95,11 +95,12 @@
       </div>
 
       <!-- Speed & RPE — always visible -->
-      <button id="statsRow" class="stats-row" type="button" aria-label="Open speed and RPE details">
+      <button id="statsRow" class="stats-row" type="button" aria-label="Open speed, RPE and estimated max details">
         <div class="stat stat-a">
           <span class="stat-label"><span class="dot a"></span>Rep A</span>
           <span class="stat-rpe"><span class="stat-rpe-pre">RPE</span><strong id="rpeA" class="mono">—</strong></span>
           <span id="speedA" class="stat-speed mono">—</span>
+          <span id="e1rmA" class="stat-e1rm mono muted">—</span>
         </div>
         <div class="stat-delta">
           <strong id="deltaMain" class="mono">—</strong>
@@ -109,6 +110,7 @@
           <span class="stat-label"><span class="dot b"></span>Rep B</span>
           <span class="stat-rpe"><span class="stat-rpe-pre">RPE</span><strong id="rpeB" class="mono">—</strong></span>
           <span id="speedB" class="stat-speed mono">—</span>
+          <span id="e1rmB" class="stat-e1rm mono muted">—</span>
         </div>
       </button>
 
@@ -162,6 +164,39 @@
         <tbody id="metricsBody" class="mono"></tbody>
       </table>
 
+      <div class="calibrate load-card">
+        <div class="calibrate-head">
+          <span>Load &amp; estimated max</span>
+          <div id="unitToggle" class="mini-seg" role="group" aria-label="Units">
+            <button type="button" data-unit="lb">lb</button>
+            <button type="button" data-unit="kg">kg</button>
+          </div>
+        </div>
+        <div class="load-grid">
+          <label class="load-field a">
+            <span class="dot a"></span><span class="load-name">A</span>
+            <input id="loadInputA" type="text" inputmode="decimal" autocomplete="off" placeholder="weight" aria-label="Rep A load" />
+            <span id="loadUnitA" class="load-unit">lb</span>
+          </label>
+          <label class="load-field b">
+            <span class="dot b"></span><span class="load-name">B</span>
+            <input id="loadInputB" type="text" inputmode="decimal" autocomplete="off" placeholder="weight" aria-label="Rep B load" />
+            <span id="loadUnitB" class="load-unit">lb</span>
+          </label>
+        </div>
+        <p id="loadStatus" class="sheet-note small load-status"></p>
+        <button id="rereadBtn" class="link-btn hidden" type="button">Re-read plates</button>
+        <div id="keyRow" class="key-row">
+          <input id="keyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste Gemini API key" aria-label="Gemini API key" />
+          <button id="keySaveBtn" class="key-save" type="button">Save</button>
+        </div>
+        <div id="keySavedRow" class="saved-cal hidden">
+          <span>Gemini reads the plates automatically</span>
+          <button id="keyRemoveBtn" class="link-btn" type="button">Remove key</button>
+        </div>
+        <p class="sheet-note small">Est. max uses the RTS RPE chart: load ÷ %1RM for one rep at the estimated RPE. Plate reading sends two still frames per video to Google Gemini; your key stays on this device. <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key</a></p>
+      </div>
+
       <div class="calibrate">
         <div class="calibrate-head">
           <span>Know Rep A's actual RPE?</span>
@@ -195,6 +230,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=8"></script>
+  <script type="module" src="./app.js?v=9"></script>
 </body>
 </html>

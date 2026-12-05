@@ -163,6 +163,40 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .stat-delta { display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; }
 .stat-delta strong { font-size: 15px; font-weight: 700; }
 .stat-delta span { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.stat-e1rm { color: var(--text); font-size: 12.5px; font-weight: 700; white-space: nowrap; }
+.stat-e1rm.muted { color: var(--faint); font-weight: 600; }
+.stat-e1rm.unsure { opacity: .7; }
+
+/* Load card */
+.load-card .calibrate-head { gap: 10px; }
+.mini-seg { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--surface); }
+.mini-seg button { padding: 4px 10px; border-radius: 7px; color: var(--muted); font-size: 12.5px; font-weight: 700; }
+.mini-seg button.active { background: var(--surface-2); color: var(--text); }
+.load-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.load-field {
+  display: flex; align-items: center; gap: 6px; padding: 0 10px; height: 44px;
+  border-radius: 11px; background: var(--surface); border: 1px solid var(--line);
+}
+.load-field:focus-within.a { border-color: var(--a); }
+.load-field:focus-within.b { border-color: var(--b); }
+.load-name { font-weight: 800; font-size: 13px; }
+.load-field input {
+  flex: 1; min-width: 0; width: 100%; background: none; border: 0; outline: 0; color: var(--text);
+  font-family: var(--mono); font-size: 16px; font-weight: 700; text-align: right; padding: 0;
+}
+.load-field input::placeholder { color: var(--faint); font-weight: 500; font-size: 14px; }
+.load-unit { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.load-status { white-space: pre-line; }
+.load-status:empty { display: none; }
+.load-card .link-btn { margin-top: 6px; padding-left: 0; }
+.key-row { display: flex; gap: 8px; margin-top: 12px; }
+.key-row input {
+  flex: 1; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--line); color: var(--text); font-size: 16px; outline: 0;
+}
+.key-row input:focus { border-color: var(--muted); }
+.key-save { padding: 0 16px; height: 40px; border-radius: 10px; background: var(--text); color: var(--bg); font-weight: 700; font-size: 14px; }
+.sheet-note a { color: var(--a); font-weight: 600; text-decoration: none; }
 
 /* Scrubber */
 .scrubber { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 16px 0; }

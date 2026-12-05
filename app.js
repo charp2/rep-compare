@@ -8,7 +8,8 @@ import {
   analyzeVideoAuto,
   autoCalibratePlate,
   seekVideoOnce,
-} from './engine.js?v=8';
+  estimateOneRepMax,
+} from './engine.js?v=9';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -16,7 +17,15 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=8';
+} from './player.js?v=9';
+import {
+  getApiKey,
+  setApiKey,
+  readLoadWithGemini,
+  grabJpegBase64,
+  toKg,
+  fromKg,
+} from './load.js?v=9';
 
 // MARK: - State
 
@@ -250,6 +259,15 @@ async function ingestNow(slot, { file = null, fromClip = null, repIndex = null }
 
     await seekVideoOnce(video, clip.markers.concentricOnset);
     clip.thumbnailUrl = captureThumb(video);
+    if (!fromClip) {
+      // Two stills for reading the plates: drive start and lockout (plates in clear view at both).
+      try {
+        const frames = [grabJpegBase64(video)];
+        await seekVideoOnce(video, clip.markers.lockout);
+        frames.push(grabJpegBase64(video));
+        clip.loadFrames = frames;
+      } catch { clip.loadFrames = null; }
+    }
 
     timings.plate = Math.round(performance.now() - tStart);
     setTileStatus(slot, 'Preparing playback…', 0.66);
@@ -266,6 +284,8 @@ async function ingestNow(slot, { file = null, fromClip = null, repIndex = null }
     timings.total = Math.round(performance.now() - tStart);
     clip.timings = timings;
     setClip(slot, clip);
+    if (fromClip) shareLoad(clip, fromClip);
+    else startLoadRead(clip);
     setTileDone(slot, clip);
     updateSameVideoButton();
     if (state.clipA && state.clipB) enterCompare();
@@ -289,8 +309,91 @@ function captureThumb(video) {
 
 function disposeClip(clip) {
   releaseFrameWindow(clip.cache);
+  clip.loadReq = (clip.loadReq || 0) + 1; // ignore any in-flight load reading
   const other = getClip(clip.slot === 'a' ? 'b' : 'a');
   if (clip.ownsUrl && clip.objectUrl && clip.objectUrl !== other?.objectUrl) URL.revokeObjectURL(clip.objectUrl);
+}
+
+// MARK: - Load & estimated max
+
+/** Kick off (or redo) the AI plate reading for a clip. Never blocks the UI. */
+function startLoadRead(clip, { force = false } = {}) {
+  if (!clip) return;
+  if (!force && clip.load?.source === 'manual') return;
+  const req = (clip.loadReq = (clip.loadReq || 0) + 1);
+  if (!clip.loadFrames?.length) { clip.load = { status: 'none' }; return; }
+  const key = getApiKey();
+  if (!key) { clip.load = { status: 'nokey' }; return; }
+  clip.load = { status: 'pending' };
+  clip.loadPromise = readLoadWithGemini(clip.loadFrames, key)
+    .then((r) => {
+      if (clip.loadReq !== req) return;
+      clip.load = { status: 'done', source: 'ai', kg: r.kg, unit: r.unit, confidence: r.confidence, summary: r.summary, model: r.model };
+      console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify(clip.load));
+    })
+    .catch((err) => {
+      if (clip.loadReq !== req) return;
+      console.warn('[RepCompare] Load reading failed', err);
+      clip.load = { status: 'error', message: err?.message || 'Couldn\u2019t read the load.', fatal: Boolean(err?.fatal) };
+    })
+    .finally(onLoadChanged);
+}
+
+/** Second rep from the same video = same bar: reuse rep A's reading instead of asking again. */
+function shareLoad(clip, fromClip) {
+  clip.load = fromClip.load ? { ...fromClip.load } : { status: 'none' };
+  if (clip.load.status === 'pending' && fromClip.loadPromise) {
+    const req = (clip.loadReq = (clip.loadReq || 0) + 1);
+    fromClip.loadPromise.finally(() => {
+      if (clip.loadReq !== req || clip.load?.status !== 'pending') return;
+      clip.load = { ...fromClip.load };
+      onLoadChanged();
+    });
+  }
+}
+
+function setManualLoad(clip, value, unit, propagated = false) {
+  if (!clip) return;
+  clip.loadReq = (clip.loadReq || 0) + 1;
+  clip.load = value > 0
+    ? { status: 'manual', source: 'manual', kg: toKg(value, unit), unit, propagated }
+    : (getApiKey() ? { status: 'none' } : { status: 'nokey' });
+}
+
+function hasLoad(clip) { return clip?.load?.kg > 0 && (clip.load.status === 'done' || clip.load.status === 'manual'); }
+
+function displayUnit() {
+  try {
+    const u = localStorage.getItem('rc_unit');
+    if (u === 'lb' || u === 'kg') return u;
+  } catch { /* ignore */ }
+  const a = hasLoad(state.clipA) ? state.clipA.load.unit : null;
+  const b = hasLoad(state.clipB) ? state.clipB.load.unit : null;
+  return a || b || 'lb';
+}
+
+function roundLoad(v) { return Math.round(v * 2) / 2; }
+function fmtNum(v) { return Number.isInteger(v) ? String(v) : v.toFixed(1); }
+function loadText(clip, unit) { return hasLoad(clip) ? `${fmtNum(roundLoad(fromKg(clip.load.kg, unit)))} ${unit}` : null; }
+
+function e1rmValue(clip, rpe, unit) {
+  if (!hasLoad(clip)) return null;
+  const kg = estimateOneRepMax(clip.load.kg, rpe);
+  return kg != null ? Math.round(fromKg(kg, unit)) : null;
+}
+
+function confidenceWord(c) { return c >= 0.75 ? 'high confidence' : c >= 0.45 ? 'medium confidence' : 'low confidence — double-check'; }
+
+function onLoadChanged() {
+  updateStats();
+  refreshInsights();
+  updatePrivacyNote();
+}
+
+function updatePrivacyNote() {
+  $('setupFoot').textContent = getApiKey()
+    ? 'Videos are analyzed on your phone. Two still frames per video go to Google Gemini to read the plates.'
+    : 'Everything runs on your phone. Nothing is uploaded.';
 }
 
 function updateSameVideoButton() {
@@ -594,6 +697,20 @@ function updateStats() {
     ? ((mB.meanConcentricVelocity / Math.max(1e-3, mA.meanConcentricVelocity)) - 1) * 100
     : cmp.durationSpeedChangePct;
   $('deltaSub').textContent = Math.abs(pct) < 2 ? 'same speed' : `B ${Math.abs(pct).toFixed(0)}% ${pct > 0 ? 'faster' : 'slower'}`;
+
+  const unit = displayUnit();
+  setE1rmLine($('e1rmA'), state.clipA, cmp.resolvedRPEA, unit);
+  setE1rmLine($('e1rmB'), state.clipB, cmp.resolvedRPEB, unit);
+}
+
+function setE1rmLine(el, clip, rpe, unit) {
+  const val = e1rmValue(clip, rpe, unit);
+  const st = clip?.load?.status;
+  el.classList.toggle('muted', val == null);
+  el.classList.toggle('unsure', val != null && st === 'done' && clip.load.confidence < 0.45);
+  if (val != null) el.textContent = `e1RM ${val} ${unit}`;
+  else if (st === 'pending') el.textContent = 'Reading plates…';
+  else el.textContent = '+ Add load';
 }
 
 function refreshInsights() {
@@ -627,8 +744,13 @@ function refreshInsights() {
   }
 
   const fmtV = (v) => (v != null ? `${v.toFixed(2)} m/s` : '—');
+  const unit = displayUnit();
+  const loadCell = (clip) => loadText(clip, unit) ?? (clip.load?.status === 'pending' ? '…' : '—');
+  const maxCell = (clip, rpe) => { const v = e1rmValue(clip, rpe, unit); return v != null ? `${v} ${unit}` : '—'; };
   const rows = [
     ['RPE (est.)', cmp.resolvedRPEA.toFixed(1), cmp.resolvedRPEB.toFixed(1)],
+    ['Load', loadCell(state.clipA), loadCell(state.clipB)],
+    ['Est. max', maxCell(state.clipA, cmp.resolvedRPEA), maxCell(state.clipB, cmp.resolvedRPEB)],
     ['Drive time', `${mA.concentricDuration.toFixed(2)} s`, `${mB.concentricDuration.toFixed(2)} s`],
   ];
   if (state.clipA.motionPattern !== 'concentricFirst' && state.clipB.motionPattern !== 'concentricFirst') {
@@ -641,7 +763,91 @@ function refreshInsights() {
     rows.push(['Bar travel', `${Math.round(mA.displacementMeters * 100)} cm`, `${Math.round(mB.displacementMeters * 100)} cm`]);
   }
   $('metricsBody').innerHTML = rows.map(([k, a, b]) => `<tr><td>${k}</td><td class="a">${a}</td><td class="b">${b}</td></tr>`).join('');
+  renderLoadCard(unit);
   requestAnimationFrame(() => drawChart($('chart'), cmp.bothMetric));
+}
+
+function renderLoadCard(unit) {
+  document.querySelectorAll('#unitToggle button').forEach((b) => b.classList.toggle('active', b.dataset.unit === unit));
+  const lines = {};
+  ['a', 'b'].forEach((slot) => {
+    const clip = getClip(slot);
+    const up = slot.toUpperCase();
+    const input = $(`loadInput${up}`);
+    $(`loadUnit${up}`).textContent = unit;
+    if (document.activeElement !== input) {
+      input.value = hasLoad(clip) ? fmtNum(roundLoad(fromKg(clip.load.kg, unit))) : '';
+    }
+    input.placeholder = clip?.load?.status === 'pending' ? 'reading…' : 'weight';
+    const l = clip?.load;
+    if (l?.status === 'done') lines[slot] = `${l.summary || 'read from the plates'} · ${confidenceWord(l.confidence)}`;
+    else if (l?.status === 'manual') lines[slot] = 'entered by you';
+    else if (l?.status === 'pending') lines[slot] = 'reading the plates…';
+    else if (l?.status === 'error') lines[slot] = l.message;
+  });
+  const statusLines = [];
+  if (sameVideo() && lines.a && lines.a === lines.b) statusLines.push(`A & B: ${lines.a}`);
+  else ['a', 'b'].forEach((s) => { if (lines[s]) statusLines.push(`${s.toUpperCase()}: ${lines[s]}`); });
+  const key = getApiKey();
+  if (!key) statusLines.unshift('Type the weight, or add a free Gemini key below and the plates are read automatically.');
+  $('loadStatus').textContent = statusLines.join('\n');
+  const canReread = Boolean(key && (state.clipA?.loadFrames || state.clipB?.loadFrames));
+  $('rereadBtn').classList.toggle('hidden', !canReread);
+  $('keyRow').classList.toggle('hidden', Boolean(key));
+  $('keySavedRow').classList.toggle('hidden', !key);
+}
+
+function sameVideo() { return Boolean(state.clipA && state.clipB && state.clipA.objectUrl === state.clipB.objectUrl); }
+
+function initLoadCard() {
+  ['a', 'b'].forEach((slot) => {
+    const input = $(`loadInput${slot.toUpperCase()}`);
+    const commit = () => {
+      const clip = getClip(slot);
+      if (!clip) return;
+      const v = parseFloat(String(input.value).replace(',', '.'));
+      const current = hasLoad(clip) ? roundLoad(fromKg(clip.load.kg, displayUnit())) : null;
+      if ((Number.isFinite(v) && v > 0 ? v : null) === current) return;
+      const unit = displayUnit();
+      setManualLoad(clip, Number.isFinite(v) ? v : 0, unit);
+      // Two reps from one video share the bar: typing A's weight fills B too (unless B was typed).
+      const other = getClip(slot === 'a' ? 'b' : 'a');
+      if (sameVideo() && (other.load?.source !== 'manual' || other.load.propagated)) setManualLoad(other, Number.isFinite(v) ? v : 0, unit, true);
+      onLoadChanged();
+    };
+    input.addEventListener('change', commit);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+  });
+  document.querySelectorAll('#unitToggle button').forEach((b) => b.addEventListener('click', () => {
+    try { localStorage.setItem('rc_unit', b.dataset.unit); } catch { /* ignore */ }
+    onLoadChanged();
+  }));
+  $('rereadBtn').addEventListener('click', () => {
+    startLoadRead(state.clipA, { force: true });
+    if (sameVideo()) shareLoad(state.clipB, state.clipA);
+    else startLoadRead(state.clipB, { force: true });
+    onLoadChanged();
+  });
+  $('keySaveBtn').addEventListener('click', () => {
+    const k = $('keyInput').value.trim();
+    if (!k) return;
+    setApiKey(k);
+    $('keyInput').value = '';
+    // Read any clip that doesn't have a load yet.
+    const needs = (c) => c && !hasLoad(c) && c.load?.status !== 'pending';
+    if (needs(state.clipA)) startLoadRead(state.clipA);
+    if (needs(state.clipB)) {
+      if (sameVideo() && state.clipA.load?.status === 'pending') shareLoad(state.clipB, state.clipA);
+      else startLoadRead(state.clipB);
+    }
+    onLoadChanged();
+  });
+  $('keyRemoveBtn').addEventListener('click', () => {
+    setApiKey('');
+    [state.clipA, state.clipB].forEach((c) => { if (c && !hasLoad(c)) { c.loadReq = (c.loadReq || 0) + 1; c.load = { status: 'nokey' }; } });
+    onLoadChanged();
+  });
+  updatePrivacyNote();
 }
 
 function drawChart(canvas, metric) {
@@ -769,7 +975,10 @@ function renderComposite(ctx, W, H, t) {
   const cmp = currentComparison();
   ctx.fillStyle = '#0B0D11';
   ctx.fillRect(0, 0, W, H);
-  const footer = 150;
+  const unit = displayUnit();
+  const maxA = e1rmValue(state.clipA, cmp.resolvedRPEA, unit);
+  const maxB = e1rmValue(state.clipB, cmp.resolvedRPEB, unit);
+  const footer = maxA != null || maxB != null ? 186 : 150;
   const area = { x: 0, y: 0, w: W, h: H - footer };
   const panes = [];
   if (state.layout === 'side') {
@@ -815,7 +1024,7 @@ function renderComposite(ctx, W, H, t) {
   });
   // Footer: RPE + speed for both
   const y0 = H - footer;
-  const col = (slot, x, m, rpe) => {
+  const col = (slot, x, m, rpe, max) => {
     ctx.textAlign = 'left';
     ctx.fillStyle = COLOR[slot];
     ctx.font = '700 22px "Plus Jakarta Sans", sans-serif';
@@ -826,13 +1035,26 @@ function renderComposite(ctx, W, H, t) {
     ctx.fillStyle = '#939CAD';
     ctx.font = '600 22px "JetBrains Mono", monospace';
     ctx.fillText(cmp.bothMetric ? speedText(m) : `${m.concentricDuration.toFixed(2)} s drive`, x, y0 + 130);
+    if (max != null) {
+      ctx.fillStyle = '#F3F5F8';
+      ctx.font = '700 24px "JetBrains Mono", monospace';
+      const label = `e1RM ${max} ${unit}`;
+      ctx.fillText(label, x, y0 + 166);
+      const labelW = ctx.measureText(label).width;
+      const load = loadText(getClip(slot), unit);
+      if (load) {
+        ctx.fillStyle = '#939CAD';
+        ctx.font = '600 18px "JetBrains Mono", monospace';
+        ctx.fillText(`@ ${load}`, x + labelW + 12, y0 + 166);
+      }
+    }
   };
-  col('a', 28, cmp.metricsA, cmp.resolvedRPEA);
-  col('b', W / 2 + 14, cmp.metricsB, cmp.resolvedRPEB);
+  col('a', 28, cmp.metricsA, cmp.resolvedRPEA, maxA);
+  col('b', W / 2 + 14, cmp.metricsB, cmp.resolvedRPEB, maxB);
   ctx.fillStyle = '#667085';
   ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
   ctx.textAlign = 'right';
-  ctx.fillText('REPCOMPARE', W - 24, H - 16);
+  ctx.fillText('REPCOMPARE', W - 24, y0 + 40);
 }
 
 async function exportVideo() {
@@ -936,3 +1158,4 @@ window.__rc = { state, clock, getClip, aspectFitRect };
 
 initSetup();
 initCompare();
+initLoadCard();
