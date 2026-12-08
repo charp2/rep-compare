@@ -11,7 +11,8 @@ import {
   estimateOneRepMax,
   orientedSize,
   drawVideoOriented,
-} from './engine.js?v=11';
+  applyCloudVisionToAnalysis,
+} from './engine.js?v=12';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -19,15 +20,17 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=11';
+} from './player.js?v=12';
 import {
   getApiKey,
   setApiKey,
+  buildVisionPayload,
+  analyzeClipWithGemini,
   readLoadWithGemini,
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=11';
+} from './load.js?v=12';
 
 // MARK: - State
 
@@ -215,23 +218,61 @@ async function ingestNow(slot, opts, token) {
       const objectUrl = URL.createObjectURL(file);
       await loadVideo(video, objectUrl);
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
-      const analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.55), { rotation });
+      const clipDur = Math.max(0.2, video.duration || 1);
+      let analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.48), { rotation, captureVision: true });
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+
+      const visionPayload = buildVisionPayload(analysis.visionRaw, analysis.rotation);
+      analysis.visionRaw = null; // release temporary tile canvases immediately
+
+      // Cloud Multimodal Vision (when key is set & not a preset-load reorient): verifies lift type,
+      // upright orientation, plate hub location, exact rep start/lockout, and barbell weight in ONE call.
+      let preResolvedVision = null;
+      let inFlightVisionPromise = null;
+      const apiKey = !presetLoad ? getApiKey() : '';
+      if (apiKey && visionPayload) {
+        status('AI verifying rep & plates…', 0.54);
+        const vp = analyzeClipWithGemini(visionPayload, clipDur, apiKey);
+        const raced = await Promise.race([
+          vp.then((v) => ({ status: 'ok', v })).catch((err) => ({ status: 'err', err })),
+          new Promise((res) => setTimeout(() => res({ status: 'timeout' }), 4800)),
+        ]);
+        if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+        if (raced.status === 'ok') {
+          preResolvedVision = raced;
+          analysis = applyCloudVisionToAnalysis(analysis, raced.v);
+        } else if (raced.status === 'err') {
+          preResolvedVision = raced;
+        } else {
+          inFlightVisionPromise = vp;
+        }
+      }
+      analysis._internal = null; // release grayscale analysis buffers before frame cache decode
+
       const idx = analysis.selectedRepIndex;
       const [ow, oh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, analysis.rotation);
+      const resolvedRotSrc = rotation != null
+        ? rotationSource
+        : (analysis.orientation?.aiAdjusted ? 'ai' : 'auto');
       clip = {
         slot,
         file,
         objectUrl,
         ownsUrl: true,
-        duration: Math.max(0.2, video.duration || 1),
+        duration: clipDur,
         rotation: analysis.rotation,
-        rotationSource: rotation != null ? rotationSource : 'auto',
+        rotationSource: resolvedRotSrc,
         orientation: analysis.orientation,
         videoWidth: ow, // upright size
         videoHeight: oh,
         motionPattern: analysis.motionPattern,
+        liftType: analysis.liftType || null,
+        visionApplied: Boolean(analysis.visionApplied),
+        visionPayload,
+        preResolvedVision,
+        inFlightVisionPromise,
         points: analysis.points,
+        flowPoints: analysis.flowPoints,
         hasReliableBarTrack: analysis.hasReliableBarTrack,
         detectedReps: analysis.detectedReps,
         selectedRepIndex: idx,
@@ -257,6 +298,8 @@ async function ingestNow(slot, opts, token) {
       clip.plateFailReason = cal?.failed ? cal.reason : null;
       console.info(`[RepCompare] Clip ${slot.toUpperCase()}`, JSON.stringify({
         pattern: clip.motionPattern,
+        liftType: clip.liftType,
+        visionApplied: clip.visionApplied,
         rotation: clip.rotation,
         orientation: clip.orientation,
         roi: clip.detectedReps[idx].roi,
@@ -268,8 +311,7 @@ async function ingestNow(slot, opts, token) {
 
     await seekVideoOnce(video, clip.markers.concentricOnset);
     clip.thumbnailUrl = captureThumb(video, clip.rotation);
-    if (!fromClip) {
-      // Two upright stills for reading the plates: drive start and lockout.
+    if (!fromClip && !clip.visionPayload) {
       try {
         const frames = [grabJpegBase64(video, clip.rotation)];
         await seekVideoOnce(video, clip.markers.lockout);
@@ -300,9 +342,33 @@ async function ingestNow(slot, opts, token) {
     const old = background ? getClip(slot) : null;
     setClip(slot, clip);
     if (old && old !== clip) disposeClip(old);
-    if (presetLoad) { clip.load = { ...presetLoad }; clip.orientChecked = true; }
-    else if (fromClip) shareLoad(clip, fromClip);
-    else startLoadRead(clip);
+    if (presetLoad) {
+      clip.load = { ...presetLoad };
+      clip.orientChecked = true;
+    } else if (fromClip) {
+      shareLoad(clip, fromClip);
+    } else if (clip.preResolvedVision) {
+      const pr = clip.preResolvedVision;
+      clip.preResolvedVision = null;
+      clip.orientChecked = true;
+      if (pr.status === 'ok' && pr.v?.load) {
+        const l = pr.v.load;
+        clip.load = { status: 'done', source: 'ai', kg: l.kg, unit: l.unit, confidence: l.confidence, summary: l.summary, model: pr.v.model };
+        console.info(`[RepCompare] Vision+Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, liftType: pr.v.liftType, reps: pr.v.reps?.length || 0, rotationToUpright: pr.v.rotationToUpright }));
+      } else if (pr.status === 'ok') {
+        clip.load = { status: 'none' };
+      } else {
+        console.warn('[RepCompare] Cloud Vision failed', pr.err);
+        clip.load = { status: 'error', message: pr.err?.message || 'Couldn\u2019t read the load.', fatal: Boolean(pr.err?.fatal) };
+      }
+      onLoadChanged();
+    } else if (clip.inFlightVisionPromise) {
+      const vp = clip.inFlightVisionPromise;
+      clip.inFlightVisionPromise = null;
+      attachVisionPromise(clip, vp);
+    } else {
+      startLoadRead(clip);
+    }
     setPaneBusy(slot, null);
     if (background && !$('compareView').classList.contains('hidden')) {
       refreshCompare();
@@ -358,35 +424,122 @@ function disposeClip(clip) {
 
 // MARK: - Load & estimated max
 
-/** Kick off (or redo) the AI plate reading for a clip. Never blocks the UI. */
-function startLoadRead(clip, { force = false } = {}) {
-  if (!clip) return;
-  if (!force && clip.load?.source === 'manual') return;
-  const req = (clip.loadReq = (clip.loadReq || 0) + 1);
-  if (!clip.loadFrames?.length) { clip.load = { status: 'none' }; return; }
-  const key = getApiKey();
-  if (!key) { clip.load = { status: 'nokey' }; return; }
-  clip.load = { status: 'pending' };
-  clip.loadPromise = readLoadWithGemini(clip.loadFrames, key)
-    .then((r) => {
-      if (clip.loadReq !== req) return;
-      clip.load = { status: 'done', source: 'ai', kg: r.kg, unit: r.unit, confidence: r.confidence, summary: r.summary, model: r.model };
-      console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, rotationToUpright: r.rotationToUpright }));
-      // Safety net: Gemini saw the frames still sideways/upside down → turn the clip and re-read
-      // it (keeping this load reading, so no second request). Never overrides a manual turn.
-      if (r.rotationToUpright && clip.rotationSource !== 'manual' && !clip.orientChecked && getClip(clip.slot) === clip) {
-        clip.orientChecked = true;
-        reorient(clip.slot, (clip.rotation || 0) + r.rotationToUpright, { source: 'ai', presetLoad: clip.load });
-      } else {
-        clip.orientChecked = true;
+/** Apply a late or post-upload Cloud Vision reading to an already-loaded clip. */
+async function applyLateVisionToClip(clip, v, req) {
+  if (!clip || clip.loadReq !== req) return;
+  const keepManual = clip.load?.source === 'manual';
+  if (!keepManual) {
+    if (v.load) {
+      clip.load = { status: 'done', source: 'ai', kg: v.load.kg, unit: v.load.unit, confidence: v.load.confidence, summary: v.load.summary, model: v.model };
+    } else if (v.kg > 0) {
+      clip.load = { status: 'done', source: 'ai', kg: v.kg, unit: v.unit, confidence: v.confidence, summary: v.summary, model: v.model };
+    } else {
+      clip.load = { status: 'none' };
+    }
+  }
+  console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, liftType: v.liftType, rotationToUpright: v.rotationToUpright }));
+
+  if (v.rotationToUpright && clip.rotationSource !== 'manual' && !clip.orientChecked && getClip(clip.slot) === clip) {
+    clip.orientChecked = true;
+    reorient(clip.slot, (clip.rotation || 0) + v.rotationToUpright, { source: 'ai', presetLoad: clip.load });
+    return;
+  }
+  clip.orientChecked = true;
+
+  // Upgrade rep start / lockout markers live if Cloud Vision returned confident rep boundaries!
+  if (Array.isArray(v.reps) && v.reps.length > 0 && (v.repConfidence ?? 0) >= 0.55 && getClip(clip.slot) === clip) {
+    const prevM = clip.markers;
+    const fused = applyCloudVisionToAnalysis({
+      rotation: clip.rotation,
+      orientation: clip.orientation,
+      motionPattern: clip.motionPattern,
+      flowPoints: clip.flowPoints || clip.points,
+      points: clip.points,
+      detectedReps: clip.detectedReps,
+      selectedRepIndex: clip.selectedRepIndex,
+      markers: clip.markers,
+      trackingSource: clip.hasReliableBarTrack ? 'autoBar' : 'autoFlow',
+      hasReliableBarTrack: clip.hasReliableBarTrack,
+      _internal: null,
+    }, { ...v, rotationToUpright: 0 });
+
+    const newIdx = Math.min(clip.selectedRepIndex, fused.detectedReps.length - 1);
+    const newM = fused.detectedReps[newIdx].markers;
+    const shifted = Math.abs(newM.repStart - prevM.repStart) > 0.10
+      || Math.abs(newM.concentricOnset - prevM.concentricOnset) > 0.10
+      || Math.abs(newM.lockout - prevM.lockout) > 0.12
+      || fused.detectedReps.length !== clip.detectedReps.length
+      || fused.motionPattern !== clip.motionPattern;
+
+    clip.motionPattern = fused.motionPattern;
+    clip.liftType = fused.liftType || clip.liftType;
+    clip.visionApplied = true;
+    clip.detectedReps = fused.detectedReps.map((r, i) => ({
+      ...r,
+      roi: r.roi || clip.detectedReps[Math.min(i, clip.detectedReps.length - 1)]?.roi || null,
+    }));
+    clip.selectedRepIndex = newIdx;
+    clip.markers = { ...newM };
+
+    if (shifted && clip.cache) {
+      const [w0, w1] = repWindow(clip);
+      const cacheEnd = clip.cache.t0 + (clip.cache.count - 1) / Math.max(1, clip.cache.fps);
+      if (w0 < clip.cache.t0 - 0.04 || w1 > cacheEnd + 0.04) {
+        try {
+          const hv = createHelperVideo();
+          await loadVideo(hv, clip.objectUrl);
+          const nextCache = await decodeFrameWindow(hv, w0, w1, { fps: 30, rotation: clip.rotation || 0 });
+          hv.removeAttribute('src');
+          hv.load();
+          if (getClip(clip.slot) === clip) {
+            releaseFrameWindow(clip.cache);
+            clip.cache = nextCache;
+          } else {
+            releaseFrameWindow(nextCache);
+          }
+        } catch { /* keep existing cache */ }
       }
-    })
+      if (sameVideo()) {
+        const other = getClip(clip.slot === 'a' ? 'b' : 'a');
+        if (other && other !== clip) {
+          other.motionPattern = clip.motionPattern;
+          other.liftType = clip.liftType;
+          other.visionApplied = true;
+          other.detectedReps = clip.detectedReps.map((r) => ({ ...r, markers: { ...r.markers } }));
+          other.selectedRepIndex = clip.slot === 'a' ? Math.max(0, clip.detectedReps.length - 1) : 0;
+          other.markers = { ...other.detectedReps[other.selectedRepIndex].markers };
+        }
+      }
+      refreshCompare();
+    }
+  }
+}
+
+function attachVisionPromise(clip, promise) {
+  const req = (clip.loadReq = (clip.loadReq || 0) + 1);
+  clip.load = { status: 'pending' };
+  clip.loadPromise = promise
+    .then((v) => applyLateVisionToClip(clip, v, req))
     .catch((err) => {
       if (clip.loadReq !== req) return;
-      console.warn('[RepCompare] Load reading failed', err);
+      console.warn('[RepCompare] Cloud Vision failed', err);
       clip.load = { status: 'error', message: err?.message || 'Couldn\u2019t read the load.', fatal: Boolean(err?.fatal) };
     })
     .finally(onLoadChanged);
+}
+
+/** Kick off (or redo) Cloud Vision rep + plate analysis for a clip. Never blocks the UI. */
+function startLoadRead(clip, { force = false } = {}) {
+  if (!clip) return;
+  if (!force && clip.load?.source === 'manual' && clip.visionApplied) return;
+  const key = getApiKey();
+  if (!key) { if (clip.load?.source !== 'manual') clip.load = { status: 'nokey' }; return; }
+  if (clip.visionPayload) {
+    attachVisionPromise(clip, analyzeClipWithGemini(clip.visionPayload, clip.duration, key));
+    return;
+  }
+  if (!clip.loadFrames?.length) { clip.load = { status: 'none' }; return; }
+  attachVisionPromise(clip, readLoadWithGemini(clip.loadFrames, key));
 }
 
 /** Second rep from the same video = same bar: reuse rep A's reading instead of asking again. */
@@ -441,9 +594,18 @@ function onLoadChanged() {
 }
 
 function updatePrivacyNote() {
-  $('setupFoot').textContent = getApiKey()
-    ? 'Videos are analyzed on your phone. Two still frames per video go to Google Gemini to read the plates.'
+  const hasKey = Boolean(getApiKey());
+  $('setupFoot').textContent = hasKey
+    ? 'Videos stay on your phone. A compact storyboard & plate frame go to Google Gemini for rep timing and load.'
     : 'Everything runs on your phone. Nothing is uploaded.';
+  const btn = $('setupAiBtn');
+  if (btn) {
+    btn.classList.toggle('on', hasKey);
+    $('setupAiLabel').textContent = hasKey
+      ? 'Cloud Vision AI active · precision rep start & plates'
+      : 'Enable Cloud Vision AI · precision rep start & plate weight';
+    $('setupKeyRemoveBtn').classList.toggle('hidden', !hasKey);
+  }
 }
 
 function updateSameVideoButton() {
@@ -886,6 +1048,10 @@ function refreshInsights() {
     : `Rep ${d > 0 ? 'B' : 'A'} was harder by ${Math.abs(d).toFixed(1)} RPE`;
 
   const notes = [];
+  if (state.clipA.visionApplied || state.clipB.visionApplied) {
+    const liftLabel = (state.clipA.liftType || state.clipB.liftType || '').replace(/_/g, ' ');
+    notes.push(`Rep boundaries verified by Cloud Vision AI + sub-frame bar kinematics${liftLabel ? ` (${liftLabel})` : ''}.`);
+  }
   if (cmp.bothMetric) {
     notes.push(`Bar speed measured from the 450 mm plate, found automatically (bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
   } else {
@@ -954,7 +1120,7 @@ function renderLoadCard(unit) {
   const key = getApiKey();
   if (!key) statusLines.unshift('Type the weight, or add a free Gemini key below and the plates are read automatically.');
   $('loadStatus').textContent = statusLines.join('\n');
-  const canReread = Boolean(key && (state.clipA?.loadFrames || state.clipB?.loadFrames));
+  const canReread = Boolean(key && (state.clipA?.visionPayload || state.clipB?.visionPayload || state.clipA?.loadFrames || state.clipB?.loadFrames));
   $('rereadBtn').classList.toggle('hidden', !canReread);
   $('keyRow').classList.toggle('hidden', Boolean(key));
   $('keySavedRow').classList.toggle('hidden', !key);
@@ -991,25 +1157,51 @@ function initLoadCard() {
     else startLoadRead(state.clipB, { force: true });
     onLoadChanged();
   });
-  $('keySaveBtn').addEventListener('click', () => {
-    const k = $('keyInput').value.trim();
+  const saveNewKey = (rawKey) => {
+    const k = (rawKey || '').trim();
     if (!k) return;
     setApiKey(k);
-    $('keyInput').value = '';
-    // Read any clip that doesn't have a load yet.
-    const needs = (c) => c && !hasLoad(c) && c.load?.status !== 'pending';
+    const needs = (c) => c && ((!hasLoad(c) && c.load?.status !== 'pending') || !c.visionApplied);
     if (needs(state.clipA)) startLoadRead(state.clipA);
     if (needs(state.clipB)) {
       if (sameVideo() && state.clipA.load?.status === 'pending') shareLoad(state.clipB, state.clipA);
       else startLoadRead(state.clipB);
     }
     onLoadChanged();
-  });
-  $('keyRemoveBtn').addEventListener('click', () => {
+  };
+  const clearKey = () => {
     setApiKey('');
     [state.clipA, state.clipB].forEach((c) => { if (c && !hasLoad(c)) { c.loadReq = (c.loadReq || 0) + 1; c.load = { status: 'nokey' }; } });
     onLoadChanged();
+  };
+  $('keySaveBtn').addEventListener('click', () => {
+    const k = $('keyInput').value.trim();
+    if (!k) return;
+    $('keyInput').value = '';
+    saveNewKey(k);
   });
+  $('keyRemoveBtn').addEventListener('click', clearKey);
+
+  // Setup screen Cloud Vision AI pill & inline key drawer
+  $('setupAiBtn')?.addEventListener('click', () => {
+    $('setupKeyDrawer').classList.toggle('hidden');
+    if (!$('setupKeyDrawer').classList.contains('hidden') && !getApiKey()) $('setupKeyInput').focus();
+  });
+  $('setupKeySaveBtn')?.addEventListener('click', () => {
+    const val = $('setupKeyInput').value.trim();
+    if (!val) return;
+    $('setupKeyInput').value = '';
+    $('setupKeyDrawer').classList.add('hidden');
+    saveNewKey(val);
+  });
+  $('setupKeyInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('setupKeySaveBtn').click();
+  });
+  $('setupKeyRemoveBtn')?.addEventListener('click', () => {
+    clearKey();
+    $('setupKeyDrawer').classList.add('hidden');
+  });
+
   updatePrivacyNote();
 }
 

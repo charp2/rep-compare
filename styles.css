@@ -89,6 +89,28 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
   margin: 0; padding: 12px 14px; border-radius: 12px;
   background: rgba(248, 113, 113, .1); color: #fecaca; font-size: 14px;
 }
+.setup-ai { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+.setup-ai + .setup-foot { margin-top: 0; }
+.setup-ai-pill {
+  align-self: center; display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 13px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+  color: var(--muted); font-size: 12.5px; font-weight: 600; text-align: left;
+}
+.setup-ai-pill:active { background: var(--surface-2); }
+.setup-ai-pill.on { color: var(--text); border-color: rgba(52, 211, 153, .38); }
+.ai-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+.setup-ai-pill.on .ai-dot { background: var(--good); }
+.setup-key-drawer {
+  padding: 12px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line);
+}
+.setup-key-drawer .key-row { margin-top: 0; }
+.setup-key-drawer .key-row input { background: var(--bg); }
+.setup-key-meta {
+  margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  color: var(--muted); font-size: 12px;
+}
+.setup-key-meta a { color: var(--a); font-weight: 600; text-decoration: none; }
 .setup-foot { margin: auto 0 0; color: var(--faint); font-size: 13px; text-align: center; }
 .pwa-hint {
   display: flex; align-items: center; gap: 10px; padding: 10px 12px;

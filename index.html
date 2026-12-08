@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=11" />
+  <link rel="stylesheet" href="./styles.css?v=12" />
 </head>
 <body>
   <main class="app-shell">
@@ -52,6 +52,24 @@
       <button id="resumeBtn" class="primary-btn hidden" type="button">Back to comparison</button>
       <button id="sameVideoBtn" class="text-link hidden" type="button"></button>
       <p id="setupError" class="setup-error hidden" role="alert"></p>
+
+      <div class="setup-ai">
+        <button id="setupAiBtn" class="setup-ai-pill" type="button">
+          <span id="setupAiDot" class="ai-dot"></span>
+          <span id="setupAiLabel">Enable Cloud Vision AI · precision rep start &amp; plate weight</span>
+        </button>
+        <div id="setupKeyDrawer" class="setup-key-drawer hidden">
+          <div class="key-row">
+            <input id="setupKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste free Gemini API key" aria-label="Gemini API key" />
+            <button id="setupKeySaveBtn" class="key-save" type="button">Save</button>
+          </div>
+          <div class="setup-key-meta">
+            <span>Storyboard frames &amp; plates are verified by Gemini Flash; key stays on this device.</span>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get free key ↗</a>
+            <button id="setupKeyRemoveBtn" class="link-btn hidden" type="button">Remove key</button>
+          </div>
+        </div>
+      </div>
 
       <p id="setupFoot" class="setup-foot">Everything runs on your phone. Nothing is uploaded.</p>
 
@@ -231,6 +249,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=11"></script>
+  <script type="module" src="./app.js?v=12"></script>
 </body>
 </html>
