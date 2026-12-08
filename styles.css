@@ -41,16 +41,32 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .setup-view {
   min-height: 100%;
   display: flex; flex-direction: column;
-  padding: calc(var(--safe-t) + 40px) 20px calc(var(--safe-b) + 24px);
-  gap: 20px;
+  padding: calc(var(--safe-t) + 32px) 20px calc(var(--safe-b) + 20px);
+  gap: 14px;
 }
+.setup-view.drag-over { outline: 2px dashed var(--a); outline-offset: -10px; }
 .brand h1 { margin: 0 0 6px; font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
-.brand p { margin: 0; color: var(--muted); max-width: 32ch; }
+.brand p { margin: 0; color: var(--muted); max-width: 36ch; }
+
+.pick-both-btn {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  padding: 14px 18px; border-radius: var(--radius);
+  background: var(--text); color: var(--bg);
+  cursor: pointer; text-align: center; transition: transform .1s, opacity .15s;
+}
+.pick-both-btn:active { transform: scale(0.985); }
+.pick-both-main { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+.pick-both-sub { font-size: 12.5px; font-weight: 600; opacity: 0.68; }
+
+.resume-row { display: flex; gap: 10px; }
+.resume-row .primary-btn, .resume-row .secondary-btn { margin-top: 0; }
+.resume-row .primary-btn { flex: 1; }
+.resume-row .swap-btn { width: auto; flex: none; padding: 14px 16px; white-space: nowrap; }
 
 .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .tile {
   position: relative; display: flex; align-items: center; justify-content: center;
-  aspect-ratio: 3 / 4.6; border-radius: var(--radius); overflow: hidden;
+  aspect-ratio: 3 / 3.6; border-radius: var(--radius); overflow: hidden;
   background: var(--surface); border: 1.5px dashed var(--line);
   cursor: pointer; transition: border-color .15s, transform .1s;
 }

@@ -11,7 +11,7 @@
  * The raw video file never leaves the device.
  */
 
-import { orientedSize, drawVideoOriented } from './engine.js?v=12';
+import { orientedSize, drawVideoOriented } from './engine.js?v=13';
 
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';
@@ -78,6 +78,7 @@ TASK 1 — IDENTIFY THE LIFT & EXACT REP TIMESTAMPS (interpolate between adjacen
 
 TASK 2 — LOCATE THE OUTER PLATE IN IMAGE 2 (t = ${hiResTime.toFixed(2)}s):
 - Set \`plateCenterX\` and \`plateCenterY\` (0 to 1, x from left edge, y from top edge) to the centre/hub of the clearest outer plate mounted on the LIFTED barbell in Image 2 (never background plates on storage trees). Set -1 if no plate is visible.
+- Also set \`plateDiameterNormY\` (0 to 1) to that outer plate's vertical top-to-bottom diameter divided by Image 2's total height (or -1 if not visible).
 
 TASK 3 — ORIENTATION & BARBELL WEIGHT:
 ${ORIENTATION_RULES}
@@ -121,6 +122,7 @@ const VISION_SCHEMA = {
     repConfidence: { type: 'NUMBER', description: '0 to 1 confidence in rep timestamps' },
     plateCenterX: { type: 'NUMBER', description: '0..1 x of outer plate hub on lifted bar in Image 2, or -1' },
     plateCenterY: { type: 'NUMBER', description: '0..1 y of outer plate hub on lifted bar in Image 2, or -1' },
+    plateDiameterNormY: { type: 'NUMBER', description: '0..1 vertical plate diameter / image height in Image 2, or -1' },
     reps: {
       type: 'ARRAY',
       description: 'Every genuine lift rep in chronological order (excluding setup, walkout, slack pull, and post-lockout drop/rack)',
@@ -226,9 +228,11 @@ export function interpretVisionReading(r, clipDuration = 60, hiResTime = 0) {
   const plateTarget = Number.isFinite(px) && Number.isFinite(py) && px >= 0.01 && px <= 0.99 && py >= 0.01 && py <= 0.99
     ? { x: px, y: py, frameTime: hiResTime }
     : null;
+  const pd = Number(r.plateDiameterNormY);
+  const plateDiameterNormY = Number.isFinite(pd) && pd >= 0.035 && pd <= 0.60 ? pd : null;
 
   if (!load && reps.length === 0 && !rotationToUpright) return null;
-  return { liftType, motionPattern, rotationToUpright, repConfidence, reps, plateTarget, load };
+  return { liftType, motionPattern, rotationToUpright, repConfidence, reps, plateTarget, plateDiameterNormY, load };
 }
 
 function drawTileOriented(ctx, src, rot, dx, dy, dw, dh) {

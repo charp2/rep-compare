@@ -12,7 +12,8 @@ import {
   orientedSize,
   drawVideoOriented,
   applyCloudVisionToAnalysis,
-} from './engine.js?v=12';
+  buildVisionPlateCalibration,
+} from './engine.js?v=13';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -20,7 +21,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=12';
+} from './player.js?v=13';
 import {
   getApiKey,
   setApiKey,
@@ -30,7 +31,7 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=12';
+} from './load.js?v=13';
 
 // MARK: - State
 
@@ -89,10 +90,22 @@ clock.speed = 0.5;
 // MARK: - Setup: two tiles, nothing else
 
 function initSetup() {
-  $('fileInputA').addEventListener('change', (e) => onFilePicked(e, 'a'));
-  $('fileInputB').addEventListener('change', (e) => onFilePicked(e, 'b'));
+  $('fileInputBoth').addEventListener('change', (e) => onFilesPicked(e, null));
+  $('fileInputA').addEventListener('change', (e) => onFilesPicked(e, 'a'));
+  $('fileInputB').addEventListener('change', (e) => onFilesPicked(e, 'b'));
   $('sameVideoBtn').addEventListener('click', compareRepsWithinA);
   $('resumeBtn').addEventListener('click', () => { if (state.clipA && state.clipB) enterCompare(); });
+  $('swapClipsBtn').addEventListener('click', swapClips);
+
+  // Desktop / iPad drag-and-drop: drop 1 or 2 videos anywhere on Setup.
+  const sv = $('setupView');
+  sv.addEventListener('dragover', (e) => { e.preventDefault(); sv.classList.add('drag-over'); });
+  sv.addEventListener('dragleave', (e) => { if (!sv.contains(e.relatedTarget)) sv.classList.remove('drag-over'); });
+  sv.addEventListener('drop', (e) => {
+    e.preventDefault();
+    sv.classList.remove('drag-over');
+    if (e.dataTransfer?.files?.length) handlePickedFiles(e.dataTransfer.files, null);
+  });
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
   const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
@@ -103,11 +116,56 @@ function initSetup() {
   });
 }
 
-function onFilePicked(event, slot) {
-  const file = event.target.files?.[0];
+function onFilesPicked(event, preferredSlot) {
+  const files = Array.from(event.target.files || []);
   event.target.value = '';
-  if (!file) return;
-  ingest(slot, { file });
+  handlePickedFiles(files, preferredSlot);
+}
+
+/**
+ * Handles 1 or 2+ videos selected in one go (from "Pick 2 lift videos", either A/B card, or drag-and-drop).
+ * - 2+ files: loads files[0] → Rep A and files[1] → Rep B automatically!
+ * - 1 file: loads into `preferredSlot` if tapped directly, otherwise fills the next empty slot (A, then B).
+ */
+function handlePickedFiles(fileList, preferredSlot = null) {
+  const all = Array.from(fileList || []).filter((f) => f && (!f.type || f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(f.name)));
+  if (all.length === 0) return;
+  if (all.length >= 2) {
+    ingest('a', { file: all[0] });
+    ingest('b', { file: all[1] });
+    return;
+  }
+  const single = all[0];
+  if (preferredSlot === 'a' || preferredSlot === 'b') {
+    ingest(preferredSlot, { file: single });
+    return;
+  }
+  // Single file picked from the unified "Pick 2 lift videos" button:
+  if (!state.clipA) {
+    ingest('a', { file: single });
+  } else if (!state.clipB) {
+    ingest('b', { file: single });
+  } else {
+    // Both slots already loaded → start fresh in A (and clear B so multi-rep single-clip prompt appears if applicable).
+    const oldB = state.clipB;
+    state.clipB = null;
+    if (oldB) disposeClip(oldB);
+    setTileDone('b', null);
+    ingest('a', { file: single });
+  }
+}
+
+function swapClips() {
+  if (!state.clipA || !state.clipB) return;
+  const a = state.clipA;
+  const b = state.clipB;
+  a.slot = 'b';
+  b.slot = 'a';
+  state.clipA = b;
+  state.clipB = a;
+  setTileDone('a', state.clipA);
+  setTileDone('b', state.clipB);
+  enterCompare();
 }
 
 function setTileStatus(slot, text, frac) {
@@ -289,13 +347,21 @@ async function ingestNow(slot, opts, token) {
         topTime: clip.markers.lockout,
         trackPoints: clip.points,
         rotation: clip.rotation,
+        hasReliableBarTrack: clip.hasReliableBarTrack,
       });
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
       if (cal && !cal.failed) {
         const { debug, ...clean } = cal;
         clip.plateCalibration = clean;
+      } else if (clip.hasReliableBarTrack && preResolvedVision?.v?.plateDiameterNormY) {
+        clip.plateCalibration = buildVisionPlateCalibration(
+          clip.points,
+          clip.markers.concentricOnset,
+          clip.markers.lockout,
+          preResolvedVision.v.plateDiameterNormY
+        );
       }
-      clip.plateFailReason = cal?.failed ? cal.reason : null;
+      clip.plateFailReason = clip.plateCalibration ? null : (cal?.failed ? cal.reason : null);
       console.info(`[RepCompare] Clip ${slot.toUpperCase()}`, JSON.stringify({
         pattern: clip.motionPattern,
         liftType: clip.liftType,
@@ -613,7 +679,7 @@ function updateSameVideoButton() {
   const a = state.clipA;
   const show = Boolean(a && !state.clipB && a.detectedReps.length > 1 && state.jobs.b >= 0);
   btn.classList.toggle('hidden', !show);
-  $('resumeBtn').classList.toggle('hidden', !(state.clipA && state.clipB));
+  $('resumeRow').classList.toggle('hidden', !(state.clipA && state.clipB));
   if (show) btn.textContent = `Or compare rep 1 vs rep ${a.detectedReps.length} from this video →`;
 }
 
@@ -1018,9 +1084,7 @@ function updateStats() {
 
   const d = cmp.deltaRPE;
   $('deltaMain').textContent = Math.abs(d) < 0.25 ? '≈ same' : `B ${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}`;
-  const pct = cmp.bothMetric
-    ? ((mB.meanConcentricVelocity / Math.max(1e-3, mA.meanConcentricVelocity)) - 1) * 100
-    : cmp.durationSpeedChangePct;
+  const pct = cmp.relativeSpeedChangePct;
   $('deltaSub').textContent = Math.abs(pct) < 2 ? 'same speed' : `B ${Math.abs(pct).toFixed(0)}% ${pct > 0 ? 'faster' : 'slower'}`;
 
   const unit = displayUnit();
@@ -1052,10 +1116,12 @@ function refreshInsights() {
     const liftLabel = (state.clipA.liftType || state.clipB.liftType || '').replace(/_/g, ' ');
     notes.push(`Rep boundaries verified by Cloud Vision AI + sub-frame bar kinematics${liftLabel ? ` (${liftLabel})` : ''}.`);
   }
-  if (cmp.bothMetric) {
-    notes.push(`Bar speed measured from the 450 mm plate, found automatically (bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
+  if (cmp.relativeSpeedBasis === 'samePlate') {
+    notes.push(`Relative bar speed is calculated mathematically assuming matching outer plates across A & B (A ${mA.meanVelocityPlates.toFixed(2)} vs B ${mB.meanVelocityPlates.toFixed(2)} plate-Ø/s; bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
+  } else if (cmp.relativeSpeedBasis === 'sameCamera') {
+    notes.push('Both reps share the same camera & plates, so relative bar speed is exact from tracked bar displacement ÷ drive time.');
   } else {
-    notes.push('A full 450 mm plate wasn\u2019t visible in both clips, so speed is estimated from rep timing.');
+    notes.push('A clear outer plate wasn\u2019t visible in both clips, so relative speed is estimated from drive duration.');
   }
   const calSuffix = cmp.isAnchored
     ? ', calibrated to your Rep A RPE'
@@ -1076,11 +1142,16 @@ function refreshInsights() {
   const unit = displayUnit();
   const loadCell = (clip) => loadText(clip, unit) ?? (clip.load?.status === 'pending' ? '…' : '—');
   const maxCell = (clip, rpe) => { const v = e1rmValue(clip, rpe, unit); return v != null ? `${v} ${unit}` : '—'; };
+  const relPct = cmp.relativeSpeedChangePct;
+  const relB = Math.abs(relPct) < 0.5
+    ? '1.00× (same)'
+    : `${cmp.relativeSpeedRatio.toFixed(2)}× (${relPct > 0 ? '+' : '−'}${Math.abs(relPct).toFixed(0)}%)`;
   const rows = [
     ['RPE (est.)', cmp.resolvedRPEA.toFixed(1), cmp.resolvedRPEB.toFixed(1)],
     ['Load', loadCell(state.clipA), loadCell(state.clipB)],
     ['Est. max', maxCell(state.clipA, cmp.resolvedRPEA), maxCell(state.clipB, cmp.resolvedRPEB)],
     ['Drive time', `${mA.concentricDuration.toFixed(2)} s`, `${mB.concentricDuration.toFixed(2)} s`],
+    ['Relative speed', '1.00×', relB],
   ];
   if (state.clipA.motionPattern !== 'concentricFirst' && state.clipB.motionPattern !== 'concentricFirst') {
     rows.push(['Descent time', `${mA.eccentricDuration.toFixed(2)} s`, `${mB.eccentricDuration.toFixed(2)} s`]);
@@ -1093,7 +1164,7 @@ function refreshInsights() {
   }
   $('metricsBody').innerHTML = rows.map(([k, a, b]) => `<tr><td>${k}</td><td class="a">${a}</td><td class="b">${b}</td></tr>`).join('');
   renderLoadCard(unit);
-  requestAnimationFrame(() => drawChart($('chart'), cmp.bothMetric));
+  requestAnimationFrame(() => drawChart($('chart'), cmp));
 }
 
 function renderLoadCard(unit) {
@@ -1205,13 +1276,16 @@ function initLoadCard() {
   updatePrivacyNote();
 }
 
-function drawChart(canvas, metric) {
+function drawChart(canvas, cmp) {
+  const metric = Boolean(cmp?.bothMetric);
   const dpr = sizeCanvas(canvas);
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const series = (clip) => {
+  const series = (clip, m) => {
     const anc = getRepAnchors(clip);
-    const scale = metric ? clip.plateCalibration.metersPerNormY : 1;
+    const scale = metric
+      ? (m.metersPerNormY || clip.plateCalibration?.metersPerNormY || 1)
+      : (m?.plateUnitsPerNormY || 1);
     const out = [];
     for (let i = 0; i <= 48; i++) {
       const tt = (i / 48) * anc.conDuration;
@@ -1220,8 +1294,8 @@ function drawChart(canvas, metric) {
     }
     return out;
   };
-  const sA = series(state.clipA);
-  const sB = series(state.clipB);
+  const sA = series(state.clipA, cmp?.metricsA);
+  const sB = series(state.clipB, cmp?.metricsB);
   const maxT = Math.max(sA[sA.length - 1].t, sB[sB.length - 1].t, 0.3);
   const maxV = Math.max(0.05, ...sA.map((p) => p.v), ...sB.map((p) => p.v)) * 1.15;
   const pad = { l: 34 * dpr, r: 8 * dpr, t: 8 * dpr, b: 20 * dpr };

@@ -1275,31 +1275,60 @@ function sampleTimeline(tl, masterTime) {
  * velocity is estimated from rep timing with a typical ROM for the detected pattern (flagged as
  * `isTimingEstimate`, and the UI shows rep time instead of m/s).
  */
-export function computeClipMetrics(clip) {
+function extractPlateUnitsScale(cal) {
+  if (!cal || cal.failed) return null;
+  if (Number.isFinite(cal.plateUnitsPerNormY) && cal.plateUnitsPerNormY > 0) return cal.plateUnitsPerNormY;
+  if (Number.isFinite(cal.metersPerNormY) && cal.metersPerNormY > 0) {
+    return cal.metersPerNormY / (cal.plateDiameterMeters || 0.45);
+  }
+  return null;
+}
+
+export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, plateUnitsOverride = null } = {}) {
   const anc = getRepAnchors(clip);
   const ecc = anc.eccDuration;
   const con = anc.conDuration;
   const total = anc.totalDuration;
-  const cal = clip.plateCalibration && clip.plateCalibration.metersPerNormY ? clip.plateCalibration : null;
+  const cal = clip.plateCalibration && !clip.plateCalibration.failed ? clip.plateCalibration : null;
 
+  const startY = interpolatePoint(clip.points, anc.bottom)?.smoothY ?? 0;
+  const endY = interpolatePoint(clip.points, anc.lockout)?.smoothY ?? startY;
+  const dispNorm = Math.max(0, endY - startY);
+
+  const plateUnitsPerNormY = plateUnitsOverride ?? extractPlateUnitsScale(cal);
   let mcv = null;
   let peak = null;
   let minSticky = null;
   let disp = null;
-  if (cal) {
-    const scale = cal.metersPerNormY;
+  let dispPlates = null;
+  let meanVelocityPlates = null;
+  let effectiveScaleMeters = null;
+
+  if (plateUnitsPerNormY != null && plateUnitsPerNormY > 0) {
+    dispPlates = dispNorm * plateUnitsPerNormY;
+    const diamMeters = plateDiameterMetersOverride
+      ?? cal?.plateDiameterMeters
+      ?? (dispPlates > 2.15 ? 0.35 : 0.45);
+    const scale = plateUnitsPerNormY * diamMeters;
+    effectiveScaleMeters = scale;
+
     const steps = Math.max(20, Math.round(con * 50));
     const vels = [];
+    const velPlatesArr = [];
     for (let i = 0; i <= steps; i++) {
       const pt = interpolatePoint(clip.points, anc.bottom + (i / steps) * con);
-      if (pt) vels.push(pt.velocityNormY * scale);
+      if (pt) {
+        vels.push(pt.velocityNormY * scale);
+        velPlatesArr.push(pt.velocityNormY * plateUnitsPerNormY);
+      }
     }
-    const startY = interpolatePoint(clip.points, anc.bottom)?.smoothY ?? 0;
-    const endY = interpolatePoint(clip.points, anc.lockout)?.smoothY ?? startY;
-    disp = Math.max(0, (endY - startY) * scale);
+    disp = dispNorm * scale;
     const posV = vels.map((v) => Math.max(0, v));
+    const posVP = velPlatesArr.map((v) => Math.max(0, v));
     const intMean = posV.length ? posV.reduce((s2, v) => s2 + v, 0) / posV.length : 0;
-    mcv = disp > 0.05 ? disp / con : intMean;
+    const intMeanP = posVP.length ? posVP.reduce((s2, v) => s2 + v, 0) / posVP.length : 0;
+    mcv = disp > 0.04 ? disp / con : intMean;
+    meanVelocityPlates = dispPlates > 0.08 ? dispPlates / con : intMeanP;
     peak = posV.length ? Math.max(...posV) : mcv;
     const s0 = Math.floor(vels.length * 0.18);
     const s1 = Math.max(s0, Math.floor(vels.length * 0.82));
@@ -1314,31 +1343,103 @@ export function computeClipMetrics(clip) {
     eccentricDuration: ecc,
     concentricDuration: con,
     totalDuration: total,
+    displacementNorm: dispNorm,
+    displacementPlates: dispPlates,
+    meanVelocityPlates,
+    plateUnitsPerNormY,
+    metersPerNormY: effectiveScaleMeters,
     meanConcentricVelocity: mcv,
     peakConcentricVelocity: peak,
     minStickingVelocity: minSticky,
     displacementMeters: disp,
     estimatedRPE,
-    isMetricCalibrated: Boolean(cal),
-    isTimingEstimate: !cal,
+    isMetricCalibrated: Boolean(effectiveScaleMeters),
+    isTimingEstimate: !effectiveScaleMeters,
     profile,
   };
 }
 
 /**
- * Compares both reps. If the user tells us Rep A's actual RPE (or has a saved personal offset
- * for this lift profile), both estimates shift by the same offset — preserving the measured speed
- * difference while removing individual velocity-profile bias.
+ * Compares both reps assuming the outer plates have the SAME physical diameter across Video A and
+ * Video B:
+ *  - Relative bar speed `v_B / v_A = ((Δy_B / d_B) / T_B) / ((Δy_A / d_A) / T_A)` is mathematically
+ *    exact — plate diameter D, camera distance, zoom, and ROM differences all cancel or are accounted
+ *    for without needing to know D.
+ *  - Both clips are evaluated with ONE shared physical plate diameter D so displayed m/s, relative %
+ *    speed difference, and ΔRPE are 100 % algebraically consistent.
+ *  - Two reps from the same video share identical camera & plate scale automatically.
  */
 export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffset = 0) {
-  const mA = computeClipMetrics(clipA);
-  const mB = computeClipMetrics(clipB);
+  const sameCamera = Boolean(clipA?.objectUrl && clipA.objectUrl === clipB?.objectUrl);
+  let uA = extractPlateUnitsScale(clipA?.plateCalibration);
+  let uB = extractPlateUnitsScale(clipB?.plateCalibration);
+  if (sameCamera) {
+    if (uA && !uB) uB = uA;
+    else if (uB && !uA) uA = uB;
+  }
 
-  // Use one shared profile so both reps are judged on the same scale
-  const sharedProfile = mA.profile.id === mB.profile.id ? mA.profile : chooseRPEProfile(clipA.motionPattern, mA.displacementMeters ?? mB.displacementMeters);
+  // Enforce a single shared physical plate diameter D across A & B (same-plate invariant).
+  let sharedPlateDiameterMeters = 0.45;
+  if (uA && uB) {
+    const preA = computeClipMetrics(clipA, { plateUnitsOverride: uA, plateDiameterMetersOverride: 0.45 });
+    const preB = computeClipMetrics(clipB, { plateUnitsOverride: uB, plateDiameterMetersOverride: 0.45 });
+    const avgPlates = 0.5 * ((preA.displacementPlates || 1) + (preB.displacementPlates || 1));
+    if (avgPlates > 2.15) sharedPlateDiameterMeters = 0.35;
+  }
+
+  const mA = computeClipMetrics(clipA, {
+    plateUnitsOverride: uA,
+    plateDiameterMetersOverride: uA && uB ? sharedPlateDiameterMeters : null,
+  });
+  const mB = computeClipMetrics(clipB, {
+    plateUnitsOverride: uB,
+    plateDiameterMetersOverride: uA && uB ? sharedPlateDiameterMeters : null,
+  });
+
+  const sharedProfile = mA.profile.id === mB.profile.id
+    ? mA.profile
+    : chooseRPEProfile(clipA.motionPattern, mA.displacementMeters ?? mB.displacementMeters);
   const bothMetric = mA.isMetricCalibrated && mB.isMetricCalibrated;
-  const speedA = bothMetric ? mA.meanConcentricVelocity : sharedProfile.typicalROM / mA.concentricDuration;
-  const speedB = bothMetric ? mB.meanConcentricVelocity : sharedProfile.typicalROM / mB.concentricDuration;
+
+  // Exact relative bar speed ratio v_B / v_A under the same-plate assumption:
+  let relativeSpeedRatio;
+  let relativeSpeedBasis;
+  if (bothMetric && mA.meanVelocityPlates > 1e-4 && mB.meanVelocityPlates > 1e-4) {
+    // D cancels identically: (dispPlates_B / T_B) / (dispPlates_A / T_A)
+    relativeSpeedRatio = mB.meanVelocityPlates / mA.meanVelocityPlates;
+    relativeSpeedBasis = 'samePlate';
+  } else if (
+    sameCamera
+    && clipA?.hasReliableBarTrack
+    && clipB?.hasReliableBarTrack
+    && mA.displacementNorm > 0.02
+    && mB.displacementNorm > 0.02
+  ) {
+    const vNormA = mA.displacementNorm / mA.concentricDuration;
+    const vNormB = mB.displacementNorm / mB.concentricDuration;
+    relativeSpeedRatio = vNormB / Math.max(1e-5, vNormA);
+    relativeSpeedBasis = 'sameCamera';
+  } else {
+    relativeSpeedRatio = mA.concentricDuration / Math.max(0.05, mB.concentricDuration);
+    relativeSpeedBasis = 'duration';
+  }
+  const relativeSpeedChangePct = (relativeSpeedRatio - 1.0) * 100.0;
+
+  let speedA;
+  let speedB;
+  if (bothMetric) {
+    speedA = mA.meanConcentricVelocity;
+    speedB = mB.meanConcentricVelocity;
+  } else if (relativeSpeedBasis === 'sameCamera') {
+    const meanNorm = 0.5 * (mA.displacementNorm + mB.displacementNorm);
+    const impliedScale = sharedProfile.typicalROM / Math.max(1e-4, meanNorm);
+    speedA = (mA.displacementNorm * impliedScale) / mA.concentricDuration;
+    speedB = (mB.displacementNorm * impliedScale) / mB.concentricDuration;
+  } else {
+    speedA = sharedProfile.typicalROM / mA.concentricDuration;
+    speedB = sharedProfile.typicalROM / mB.concentricDuration;
+  }
+
   const rawRPEA = 10.0 - (speedA - sharedProfile.mvt) / sharedProfile.perRPE;
   const rawRPEB = 10.0 - (speedB - sharedProfile.mvt) / sharedProfile.perRPE;
   const isAnchored = anchorClipARPE != null;
@@ -1350,7 +1451,6 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
   const rpeB = clampRPE(rawRPEB + appliedOffset);
 
   const concentricDurationDelta = mB.concentricDuration - mA.concentricDuration;
-  // Positive => B's concentric was faster than A's
   const durationSpeedChangePct = ((mA.concentricDuration / Math.max(0.05, mB.concentricDuration)) - 1.0) * 100.0;
   const meanVelocityDelta = bothMetric ? mB.meanConcentricVelocity - mA.meanConcentricVelocity : null;
 
@@ -1358,6 +1458,10 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     metricsA: mA,
     metricsB: mB,
     bothMetric,
+    sharedPlateDiameterMeters,
+    relativeSpeedRatio,
+    relativeSpeedChangePct,
+    relativeSpeedBasis,
     concentricDurationDelta,
     durationSpeedChangePct,
     meanVelocityDelta,
@@ -2684,7 +2788,7 @@ export function findPlateEllipse(E, opts = {}) {
   scored = scored.slice(0, 12);
 
   // Local refinement of the best candidates
-  let best = null;
+  const refined = [];
   for (const c of scored) {
     let cur = c;
     for (let iter = 0; iter < 3; iter++) {
@@ -2707,11 +2811,23 @@ export function findPlateEllipse(E, opts = {}) {
       }
       if (!improved) break;
     }
-    // Mild preference for larger rims (outer plate edge beats inner hub rings)
-    const rank = cur.coverage * (1 + 0.12 * (cur.b / Math.max(1, bMax)));
-    if (!best || rank > best.rank) best = { ...cur, rank };
+    // Normalize size bonus to a fixed 0.15*h reference (not bMax) so allowing large close-up plates
+    // never weakens outer-rim vs inner-hub preference at normal camera distances.
+    const sizeBonus = Math.min(1.25, cur.b / Math.max(1, 0.15 * h));
+    const rank = cur.coverage * (1 + 0.14 * sizeBonus);
+    refined.push({ ...cur, rank });
   }
-  return best;
+  // Concentric inner-hub suppression: if a smaller ring sits inside a valid larger rim at the same
+  // centre, the smaller ring is the plate's hub/groove and the larger one is the true outer rim.
+  const outerFiltered = refined.filter((inner) => !refined.some((outer) =>
+    outer !== inner
+    && outer.b >= inner.b * 1.22
+    && Math.hypot(outer.cx - inner.cx, outer.cy - inner.cy) <= outer.b * 0.35
+    && outer.coverage >= inner.coverage - 0.10
+  ));
+  const pool = outerFiltered.length ? outerFiltered : refined;
+  pool.sort((a, b) => b.rank - a.rank);
+  return pool[0] || null;
 }
 
 /**
@@ -2753,74 +2869,159 @@ export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoin
   const con = topTime - bottomTime;
   const Ft = await grabFrameRGB(video, topTime, w, h, ctx, rotation);
   const Fb = await grabFrameRGB(video, bottomTime, w, h, ctx, rotation);
-  const et = findPlateEllipse(buildMovingEdgeMap(Ft, Fb), {});
-  if (!et || et.coverage < 0.55) return { failed: true, reason: 'no-plate-top', debug: { et, w, h } };
+  const frameCache = new Map([[0, Fb], [1, Ft]]);
+  const getFrameAtFrac = async (frac) => {
+    const key = Math.round(frac * 100) / 100;
+    if (frameCache.has(key)) return frameCache.get(key);
+    const fr = await grabFrameRGB(video, bottomTime + frac * con, w, h, ctx, rotation);
+    frameCache.set(key, fr);
+    return fr;
+  };
 
-  const trackTop = interpolatePoint(trackPoints, topTime).smoothY;
-  const measurements = [];
-  let debugBottom = null;
-  for (const frac of [0, 0.2, 0.4, 0.6]) {
-    const tf = bottomTime + frac * con;
-    const F = frac === 0 ? Fb : await grabFrameRGB(video, tf, w, h, ctx, rotation);
-    const dTrack = trackTop - interpolatePoint(trackPoints, tf).smoothY; // normalized, >0
-    if (!(dTrack > 0.008)) continue;
-    const dTrackPx = dTrack * h;
-    // Plate is at a different depth than the tracked point: allow 0.5×–2× of the track's travel.
-    const ef = findShapedEllipse(
-      buildMovingEdgeMap(F, Ft),
-      et.a,
-      et.b,
-      [et.cx - 0.10 * w, et.cx + 0.10 * w],
-      [et.cy + 0.5 * dTrackPx - 3, et.cy + 2.0 * dTrackPx + 3]
-    );
-    if (frac === 0) debugBottom = ef;
-    if (!ef || ef.coverage < 0.5) continue;
-    const dPlateNorm = (ef.cy - et.cy) / h;
-    if (dPlateNorm < 0.01) continue;
-    measurements.push({ frac, tf, ef, ratio: dPlateNorm / dTrack, dPlateNorm, coverage: ef.coverage });
-  }
-  if (measurements.length === 0) return { failed: true, reason: 'plate-hidden', debug: { eb: debugBottom, et, w, h } };
+  // Pass 1: standard plate diameter range [5%..30% of frame height] (preserves full seed density).
+  // Pass 2: close-up range [28%..54% of frame height] (phone on floor near deadlift, e.g. IMG_0405)
+  //         and bottom-frame reference fallback if top rim clipped the top of the frame.
+  const passes = [
+    { refFrac: 1.0, opts: { minNormDiam: 0.05, maxNormDiam: 0.30 } },
+    { refFrac: 1.0, opts: { minNormDiam: 0.28, maxNormDiam: 0.54 } },
+    { refFrac: 0.0, opts: { minNormDiam: 0.05, maxNormDiam: 0.50 } },
+  ];
 
-  // Prefer the measurement with the largest travel (most precise); require agreement if several.
-  measurements.sort((p, q) => q.dPlateNorm - p.dPlateNorm);
-  const ratios = measurements.map((m) => m.ratio).sort((a, b) => a - b);
-  const medRatio = ratios[Math.floor(ratios.length / 2)];
-  const consistent = measurements.filter((m) => Math.abs(m.ratio - medRatio) / medRatio <= 0.22);
-  if (measurements.length >= 2 && consistent.length < 2) {
-    return { failed: true, reason: 'inconsistent', debug: { eb: measurements[0].ef, et, w, h, measurements } };
+  let lastReason = 'no-plate-top';
+  let lastDebug = { w, h };
+
+  for (const pass of passes) {
+    const Fref = pass.refFrac === 1.0 ? Ft : Fb;
+    const Fopp = pass.refFrac === 1.0 ? Fb : Ft;
+    const eRef = findPlateEllipse(buildMovingEdgeMap(Fref, Fopp), pass.opts);
+    if (!eRef || eRef.coverage < 0.55) {
+      lastDebug = { et: eRef, w, h };
+      continue;
+    }
+
+    const tRef = bottomTime + pass.refFrac * con;
+    const trackRefY = interpolatePoint(trackPoints, tRef).smoothY;
+    const measurements = [];
+    let debugOpp = null;
+    const probeFracs = pass.refFrac === 1.0 ? [0, 0.2, 0.4, 0.6] : [1.0, 0.8, 0.6, 0.4];
+
+    for (const frac of probeFracs) {
+      const tf = bottomTime + frac * con;
+      const dTrackSigned = trackRefY - interpolatePoint(trackPoints, tf).smoothY; // >0 when tf is below tRef
+      const dTrackAbs = Math.abs(dTrackSigned);
+      if (!(dTrackAbs > 0.008)) continue;
+      const F = await getFrameAtFrac(frac);
+      const dPy = dTrackSigned * h;
+      const yLo = dPy >= 0 ? eRef.cy + 0.5 * dPy - 3 : eRef.cy + 2.0 * dPy - 3;
+      const yHi = dPy >= 0 ? eRef.cy + 2.0 * dPy + 3 : eRef.cy + 0.5 * dPy + 3;
+      const ef = findShapedEllipse(
+        buildMovingEdgeMap(F, Fref),
+        eRef.a,
+        eRef.b,
+        [eRef.cx - 0.10 * w, eRef.cx + 0.10 * w],
+        [yLo, yHi]
+      );
+      if (frac === probeFracs[0]) debugOpp = ef;
+      if (!ef || ef.coverage < 0.5) continue;
+      const dPlateSigned = (ef.cy - eRef.cy) / h;
+      if (dPlateSigned * dTrackSigned <= 0 || Math.abs(dPlateSigned) < 0.01) continue;
+      measurements.push({
+        frac,
+        tf,
+        ef,
+        ratio: Math.abs(dPlateSigned) / dTrackAbs,
+        dPlateNorm: Math.abs(dPlateSigned),
+        coverage: ef.coverage,
+      });
+    }
+
+    if (measurements.length === 0) {
+      lastReason = 'plate-hidden';
+      lastDebug = { eb: debugOpp, et: eRef, w, h };
+      continue;
+    }
+    measurements.sort((p, q) => q.dPlateNorm - p.dPlateNorm);
+    const ratios = measurements.map((m) => m.ratio).sort((a, b) => a - b);
+    const medRatio = ratios[Math.floor(ratios.length / 2)];
+    const consistent = measurements.filter((m) => Math.abs(m.ratio - medRatio) / medRatio <= 0.22);
+    if (measurements.length >= 2 && consistent.length < 2) {
+      lastReason = 'inconsistent';
+      lastDebug = { eb: measurements[0].ef, et: eRef, w, h, measurements };
+      continue;
+    }
+    const chosen = consistent[0] || measurements[0];
+    const result = evaluatePlateScale(eRef, tRef, chosen, w, h, trackPoints, bottomTime, topTime);
+    if (!result) {
+      lastReason = 'sanity';
+      lastDebug = { eb: chosen.ef, et: eRef, w, h, measurements };
+      continue;
+    }
+    return { ...result, debug: { eb: chosen.ef, et: eRef, w, h, measurements } };
   }
-  const chosen = consistent[0] || measurements[0];
-  const result = evaluatePlateScale(et, chosen, w, h, trackPoints, bottomTime, topTime);
-  if (!result) return { failed: true, reason: 'sanity', debug: { eb: chosen.ef, et, w, h, measurements } };
-  return { ...result, debug: { eb: chosen.ef, et, w, h, measurements } };
+
+  return { failed: true, reason: lastReason, debug: lastDebug };
 }
 
-function evaluatePlateScale(et, m, w, h, trackPoints, bottomTime, topTime) {
-  const plateNormDiam = (2 * et.b) / h;
-  if (plateNormDiam < 0.04 || plateNormDiam > 0.40) return null;
-  const plateDiameterMeters = 0.45;
-  const metersPerNormYAtPlate = plateDiameterMeters / plateNormDiam;
-  const metersPerNormY = metersPerNormYAtPlate * m.ratio; // scale for the TRACK's units
+function evaluatePlateScale(eRef, tRef, m, w, h, trackPoints, bottomTime, topTime) {
+  const plateNormDiam = (2 * eRef.b) / h;
+  if (plateNormDiam < 0.035 || plateNormDiam > 0.56) return null;
   const dTrackTotal = interpolatePoint(trackPoints, topTime).smoothY - interpolatePoint(trackPoints, bottomTime).smoothY;
-  const romMeters = dTrackTotal * metersPerNormY;
-  if (!(romMeters >= 0.12 && romMeters <= 0.95)) return null;
-  const mcv = romMeters / Math.max(0.05, topTime - bottomTime);
-  if (!(mcv >= 0.06 && mcv <= 2.2)) return null;
+  if (!(dTrackTotal > 0.012)) return null;
+
+  // Exact dimensionless scale in outer-plate diameters (independent of whether plates are 450 mm,
+  // 35 lb, or 25 lb — guarantees mathematically exact relative bar speed across A & B!).
+  const plateUnitsPerNormY = m.ratio / plateNormDiam;
+  const romPlates = dTrackTotal * plateUnitsPerNormY;
+  if (!(romPlates >= 0.18 && romPlates <= 3.20)) return null;
+  const velPlates = romPlates / Math.max(0.05, topTime - bottomTime);
+  if (!(velPlates >= 0.08 && velPlates <= 6.0)) return null;
+
+  const plateDiameterMeters = romPlates > 2.15 ? 0.35 : 0.45;
+  const metersPerNormY = plateUnitsPerNormY * plateDiameterMeters;
+  const romMeters = romPlates * plateDiameterMeters;
+
   return {
-    source: 'auto',
-    frameTime: topTime,
-    centerX: et.cx / (w - 1),
-    centerY: 1 - et.cy / (h - 1),
-    normWidth: (2 * et.a) / w,
+    source: m.ratioSource === 'rigidBarTrack' ? 'autoRigid' : 'auto',
+    frameTime: tRef,
+    centerX: eRef.cx / (w - 1),
+    centerY: 1 - eRef.cy / (h - 1),
+    normWidth: (2 * eRef.a) / w,
     normHeight: plateNormDiam,
+    plateUnitsPerNormY,
+    romPlates,
     plateDiameterMeters,
     metersPerNormY,
     romMeters,
-    confidence: Math.min(et.coverage, m.coverage),
+    confidence: Math.min(eRef.coverage, m.coverage),
     ellipses: {
       measured: { cx: m.ef.cx / w, cy: m.ef.cy / h, a: m.ef.a / w, b: m.ef.b / h, time: m.tf },
-      top: { cx: et.cx / w, cy: et.cy / h, a: et.a / w, b: et.b / h, time: topTime },
+      top: { cx: eRef.cx / w, cy: eRef.cy / h, a: eRef.a / w, b: eRef.b / h, time: tRef },
     },
+  };
+}
+
+/**
+ * Fallback plate-diameter calibration from Cloud Vision's `plateDiameterNormY` when a low-contrast
+ * black plate didn't yield a full CV edge ellipse, paired with a verified rigid barbell track.
+ */
+export function buildVisionPlateCalibration(trackPoints, bottomTime, topTime, plateDiameterNormY) {
+  if (!trackPoints?.length || !(topTime > bottomTime)) return null;
+  if (!Number.isFinite(plateDiameterNormY) || plateDiameterNormY < 0.04 || plateDiameterNormY > 0.56) return null;
+  const dTrackTotal = interpolatePoint(trackPoints, topTime).smoothY - interpolatePoint(trackPoints, bottomTime).smoothY;
+  if (!(dTrackTotal > 0.015)) return null;
+  const plateUnitsPerNormY = 1 / plateDiameterNormY;
+  const romPlates = dTrackTotal * plateUnitsPerNormY;
+  if (!(romPlates >= 0.18 && romPlates <= 3.20)) return null;
+  const plateDiameterMeters = romPlates > 2.15 ? 0.35 : 0.45;
+  return {
+    source: 'aiPlate',
+    normHeight: plateDiameterNormY,
+    plateUnitsPerNormY,
+    romPlates,
+    plateDiameterMeters,
+    metersPerNormY: plateUnitsPerNormY * plateDiameterMeters,
+    romMeters: romPlates * plateDiameterMeters,
+    confidence: 0.55,
   };
 }
 

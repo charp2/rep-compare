@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=12" />
+  <link rel="stylesheet" href="./styles.css?v=13" />
 </head>
 <body>
   <main class="app-shell">
@@ -22,8 +22,17 @@
     <section id="setupView" class="setup-view" aria-label="Choose two lift videos">
       <header class="brand">
         <h1>RepCompare</h1>
-        <p>Pick two lift videos. We find the rep, sync the drives, and read bar speed &amp; RPE.</p>
+        <p>Select both lift videos at once. We find the reps, sync the drives, and calculate bar speed &amp; RPE.</p>
       </header>
+
+      <label id="pickBothBtn" class="pick-both-btn" for="fileInputBoth">
+        <span class="pick-both-main">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          <span>Pick 2 lift videos</span>
+        </span>
+        <span class="pick-both-sub">Select A &amp; B together in one go</span>
+        <input id="fileInputBoth" type="file" accept="video/*" multiple class="visually-hidden" />
+      </label>
 
       <div class="tiles">
         <label id="tileA" class="tile tile-a" for="fileInputA">
@@ -34,7 +43,7 @@
             <span id="tileStatusTextA">Reading video…</span>
             <span class="tile-progress"><span id="tileProgressA" class="tile-progress-fill a"></span></span>
           </span>
-          <input id="fileInputA" type="file" accept="video/*" class="visually-hidden" />
+          <input id="fileInputA" type="file" accept="video/*" multiple class="visually-hidden" />
         </label>
 
         <label id="tileB" class="tile tile-b" for="fileInputB">
@@ -45,11 +54,14 @@
             <span id="tileStatusTextB">Reading video…</span>
             <span class="tile-progress"><span id="tileProgressB" class="tile-progress-fill b"></span></span>
           </span>
-          <input id="fileInputB" type="file" accept="video/*" class="visually-hidden" />
+          <input id="fileInputB" type="file" accept="video/*" multiple class="visually-hidden" />
         </label>
       </div>
 
-      <button id="resumeBtn" class="primary-btn hidden" type="button">Back to comparison</button>
+      <div id="resumeRow" class="resume-row hidden">
+        <button id="resumeBtn" class="primary-btn" type="button">Back to comparison</button>
+        <button id="swapClipsBtn" class="secondary-btn swap-btn" type="button" title="Swap Rep A and Rep B">⇄ Swap A/B</button>
+      </div>
       <button id="sameVideoBtn" class="text-link hidden" type="button"></button>
       <p id="setupError" class="setup-error hidden" role="alert"></p>
 
@@ -249,6 +261,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=12"></script>
+  <script type="module" src="./app.js?v=13"></script>
 </body>
 </html>
