@@ -1,0 +1,4 @@
+# Pulled private telemetry & storyboards (kept out of public git)
+.eval-cache/
+node_modules/
+.DS_Store

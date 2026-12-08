@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=13" />
+  <link rel="stylesheet" href="./styles.css?v=14" />
 </head>
 <body>
   <main class="app-shell">
@@ -66,10 +66,16 @@
       <p id="setupError" class="setup-error hidden" role="alert"></p>
 
       <div class="setup-ai">
-        <button id="setupAiBtn" class="setup-ai-pill" type="button">
-          <span id="setupAiDot" class="ai-dot"></span>
-          <span id="setupAiLabel">Enable Cloud Vision AI · precision rep start &amp; plate weight</span>
-        </button>
+        <div class="setup-pills">
+          <button id="setupAiBtn" class="setup-ai-pill" type="button">
+            <span id="setupAiDot" class="ai-dot"></span>
+            <span id="setupAiLabel">Enable Cloud Vision AI · precision rep start &amp; plate weight</span>
+          </button>
+          <button id="setupTelemetryBtn" class="setup-ai-pill" type="button" aria-label="Telemetry log and cloud sync">
+            <span class="ai-dot"></span>
+            <span id="setupTelemetryLabel">Telemetry · local</span>
+          </button>
+        </div>
         <div id="setupKeyDrawer" class="setup-key-drawer hidden">
           <div class="key-row">
             <input id="setupKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste free Gemini API key" aria-label="Gemini API key" />
@@ -168,6 +174,9 @@
         <button id="layoutBtn" class="ctrl" type="button" aria-label="Overlay reps" title="Overlay">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3.5" y="5.5" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="5.5" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
         </button>
+        <button id="flagBtn" class="ctrl" type="button" aria-label="Flag issue with this comparison" title="Flag issue">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 21V4m0 0h10.8l-1.8 3.5L15.8 11H5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
       </div>
     </section>
   </main>
@@ -261,6 +270,75 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=13"></script>
+  <!-- ==================== FLAG & TELEMETRY ==================== -->
+  <div id="flagSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Flag comparison and telemetry">
+    <div class="sheet-panel">
+      <div class="sheet-grab"></div>
+      <div class="sheet-head">
+        <h2 id="flagSheetTitle">Flag comparison</h2>
+        <button class="sheet-done" data-close="flagSheet">Done</button>
+      </div>
+
+      <div id="flagActiveSection">
+        <div class="run-meta-row">
+          <button id="copyRunIdBtn" class="run-id-chip mono" type="button" title="Tap to copy Run ID">—</button>
+          <span id="runSyncBadge" class="sync-badge">Logged on device</span>
+        </div>
+        <p class="sheet-note small">Tap what looked off — full bar kinematics &amp; storyboards are already captured so this pair can be inspected and promoted to evals.</p>
+
+        <div id="flagReasonGrid" class="flag-chips" role="group" aria-label="Issue categories"></div>
+
+        <textarea id="flagNoteInput" class="flag-note-input" rows="2" placeholder="Optional note (e.g. Rep A slack pull counted as start at 0.7s)"></textarea>
+
+        <p id="flagFeedback" class="sheet-note small flag-feedback hidden"></p>
+
+        <button id="submitFlagBtn" class="primary-btn" type="button">Flag &amp; save for eval</button>
+        <button id="exportBundleBtn" class="secondary-btn" type="button">Share / download eval bundle</button>
+      </div>
+
+      <div class="calibrate telemetry-card">
+        <div class="calibrate-head">
+          <span>Cloud telemetry sync</span>
+          <span id="telemetrySinkBadge" class="sync-badge">Local only</span>
+        </div>
+        <p class="sheet-note small">Automatically streams every comparison &amp; flagged run to private repo <span class="mono">charp2/rep-compare-telemetry</span> for after-the-fact inspection and evals.</p>
+
+        <div id="telemetrySavedRow" class="saved-cal hidden">
+          <span id="telemetrySavedLabel" class="mono">charp2/rep-compare-telemetry</span>
+          <div class="telemetry-actions">
+            <button id="syncPendingBtn" class="link-btn" type="button">Sync all</button>
+            <button id="telemetryClearBtn" class="link-btn" type="button">Disconnect</button>
+          </div>
+        </div>
+
+        <div id="telemetryConfigForm">
+          <div class="key-row">
+            <input id="telemetryTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste GitHub token (rep-compare-telemetry)" aria-label="GitHub telemetry token" />
+            <button id="telemetrySaveBtn" class="key-save" type="button">Connect</button>
+          </div>
+          <details class="telemetry-adv">
+            <summary>Custom repo or ingest Worker URL</summary>
+            <div class="key-row">
+              <input id="telemetryRepoInput" type="text" autocomplete="off" spellcheck="false" placeholder="charp2/rep-compare-telemetry" aria-label="GitHub telemetry repo" />
+            </div>
+            <div class="key-row">
+              <input id="telemetryEndpointInput" type="url" autocomplete="off" spellcheck="false" placeholder="https://rep-compare-telemetry.<acct>.workers.dev" aria-label="Telemetry ingest Worker URL" />
+            </div>
+          </details>
+        </div>
+        <p id="telemetrySyncStatus" class="sheet-note small hidden"></p>
+      </div>
+
+      <div id="recentRunsCard" class="calibrate recent-runs-card">
+        <div class="calibrate-head">
+          <span>Recent logged comparisons</span>
+          <span id="recentRunsCount" class="mono muted-xs">0</span>
+        </div>
+        <div id="recentRunsList" class="recent-runs-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js?v=14"></script>
 </body>
 </html>

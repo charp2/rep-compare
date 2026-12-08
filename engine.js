@@ -1370,7 +1370,10 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
  *  - Two reps from the same video share identical camera & plate scale automatically.
  */
 export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffset = 0) {
-  const sameCamera = Boolean(clipA?.objectUrl && clipA.objectUrl === clipB?.objectUrl);
+  const sameCamera = Boolean(
+    (clipA?.objectUrl && clipA.objectUrl === clipB?.objectUrl)
+    || (clipA?.sameVideoKey && clipA.sameVideoKey === clipB?.sameVideoKey)
+  );
   let uA = extractPlateUnitsScale(clipA?.plateCalibration);
   let uB = extractPlateUnitsScale(clipB?.plateCalibration);
   if (sameCamera) {
@@ -1994,6 +1997,7 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   if (rotation) {
     for (let i = 0; i < frameCount; i++) frames[i] = rotateGray(frames[i], w0, h0, rotation).data;
   }
+  const perceptualHash = computeVideoPerceptualHash(frames, w, h);
 
   // Stage 1: Compute horizontal-edge moving-pixel vertical optical flow (ignores vertical rack posts & static torso!)
   const flowRaw = extractVerticalOpticalFlowTrack(frames, times, w, h);
@@ -2045,6 +2049,9 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   return {
     rotation,
     orientation,
+    perceptualHash,
+    sampleFPS,
+    frameCount,
     motionPattern,
     flowPoints,
     rigidDiagnostics: rigidResult ? {
@@ -2072,7 +2079,7 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
 export function applyCloudVisionToAnalysis(analysis, vision) {
   if (!analysis || !vision) return analysis;
   const internal = analysis._internal;
-  let { rotation, orientation, flowPoints, points, hasReliableBarTrack, trackingSource, motionPattern } = analysis;
+  let { rotation, orientation, perceptualHash, flowPoints, points, hasReliableBarTrack, trackingSource, motionPattern } = analysis;
   const duration = internal?.duration || Math.max(0.5, ...(analysis.points || []).map((pt) => pt.time));
 
   // 1. If Gemini saw the already-oriented storyboard still sideways/upside-down, rotate in-memory frames!
@@ -2084,6 +2091,7 @@ export function applyCloudVisionToAnalysis(analysis, vision) {
     internal.h = rotated[0].h;
     rotation = (rotation + extra) % 360;
     orientation = { ...orientation, rotation, sideways: rotation % 180 !== 0, confidence: 1, aiAdjusted: extra };
+    perceptualHash = computeVideoPerceptualHash(internal.frames, internal.w, internal.h);
     const flowRaw = extractVerticalOpticalFlowTrack(internal.frames, internal.times, internal.w, internal.h);
     flowPoints = enrichTrackPoints(flowRaw, internal.sampleFPS);
     const rigid = findBestRigidBarbellTrack(internal.frames, internal.times, internal.w, internal.h, internal.sampleFPS, flowPoints);
@@ -2201,6 +2209,7 @@ export function applyCloudVisionToAnalysis(analysis, vision) {
     ...analysis,
     rotation,
     orientation,
+    perceptualHash,
     motionPattern,
     flowPoints,
     points,
@@ -3133,3 +3142,222 @@ function scoreZNCC(gray, w, cx, cy, r, tVals, tNorm, count) {
   const denom = Math.sqrt(varSum) * tNorm;
   return denom > 1e-5 ? dot / denom : 0;
 }
+
+// MARK: - Spatio-Temporal Upright Perceptual Video Fingerprint (vph1)
+
+const NIBBLE_POPCOUNT = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+const DCT_N = 32;
+const DCT_K = 8;
+const DCT_COS = (() => {
+  const m = new Float64Array(DCT_K * DCT_N);
+  for (let u = 0; u < DCT_K; u++) {
+    for (let x = 0; x < DCT_N; x++) {
+      m[u * DCT_N + x] = Math.cos(((2 * x + 1) * u * Math.PI) / (2 * DCT_N));
+    }
+  }
+  return m;
+})();
+
+function medianOf(values) {
+  const sorted = Array.from(values).sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+/**
+ * True 64-bit 2D-DCT Perceptual Hash (32×32 box-averaged luma -> top-left 8×8 AC DCT harmonics vs median).
+ * Immune to flat-wall pixel noise, H.264/HEVC re-compression, resolution scaling, and container remuxing.
+ */
+function dctPHash64Hex(plane, w, h) {
+  const small = new Float64Array(DCT_N * DCT_N);
+  for (let r = 0; r < DCT_N; r++) {
+    const y0 = Math.floor((r * h) / DCT_N);
+    const y1 = Math.max(y0 + 1, Math.floor(((r + 1) * h) / DCT_N));
+    for (let c = 0; c < DCT_N; c++) {
+      const x0 = Math.floor((c * w) / DCT_N);
+      const x1 = Math.max(x0 + 1, Math.floor(((c + 1) * w) / DCT_N));
+      let sum = 0;
+      let cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        const row = y * w;
+        for (let x = x0; x < x1; x++) {
+          sum += plane[row + x];
+          cnt++;
+        }
+      }
+      small[r * DCT_N + c] = sum / Math.max(1, cnt);
+    }
+  }
+
+  // Row-wise 1D DCT (8 frequencies × 32 rows)
+  const tmp = new Float64Array(DCT_N * DCT_K);
+  for (let r = 0; r < DCT_N; r++) {
+    const rowOff = r * DCT_N;
+    for (let v = 0; v < DCT_K; v++) {
+      const cosOff = v * DCT_N;
+      let s = 0;
+      for (let c = 0; c < DCT_N; c++) s += small[rowOff + c] * DCT_COS[cosOff + c];
+      tmp[r * DCT_K + v] = s;
+    }
+  }
+
+  // Column-wise 1D DCT -> 8×8 low-frequency block
+  const coeffs = new Float64Array(64);
+  for (let u = 0; u < DCT_K; u++) {
+    const cosOff = u * DCT_N;
+    for (let v = 0; v < DCT_K; v++) {
+      let s = 0;
+      for (let r = 0; r < DCT_N; r++) s += DCT_COS[cosOff + r] * tmp[r * DCT_K + v];
+      coeffs[u * DCT_K + v] = s;
+    }
+  }
+
+  // Exclude DC offset coeffs[0] when computing AC median so overall brightness shift cancels out.
+  const acMed = medianOf(coeffs.subarray(1));
+  coeffs[0] = acMed; // slot 0 becomes deterministic 0 bit
+
+  let hex = '';
+  for (let row = 0; row < 8; row++) {
+    let byte = 0;
+    const base = row * 8;
+    for (let col = 0; col < 8; col++) {
+      if (coeffs[base + col] > acMed + 1e-6) byte |= (1 << (7 - col));
+    }
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * 128-bit Spatio-Temporal Foreground Trajectory Hash (16 normalized time slices × 8 coarse 4×2 zones).
+ * Static tripod background cancels via `|frame[t] - temporalMean|`, leaving ONLY where the lifter &
+ * barbell are moving at each 1/16th of the clip!
+ */
+function motionTrajectoryHash128Hex(frames, meanPlane, w, h) {
+  const n = frames.length;
+  let hex = '';
+  const zoneEnergies = new Float64Array(8);
+  for (let s = 0; s < 16; s++) {
+    const frac = 0.06 + (s / 15) * 0.88;
+    const fr = frames[Math.min(n - 1, Math.max(0, Math.round(frac * (n - 1))))];
+    zoneEnergies.fill(0);
+    for (let rz = 0; rz < 4; rz++) {
+      const y0 = Math.floor((rz * h) / 4);
+      const y1 = Math.max(y0 + 1, Math.floor(((rz + 1) * h) / 4));
+      for (let cz = 0; cz < 2; cz++) {
+        const x0 = Math.floor((cz * w) / 2);
+        const x1 = Math.max(x0 + 1, Math.floor(((cz + 1) * w) / 2));
+        let sum = 0;
+        let cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          const row = y * w;
+          for (let x = x0; x < x1; x++) {
+            sum += Math.abs(fr[row + x] - meanPlane[row + x]);
+            cnt++;
+          }
+        }
+        zoneEnergies[rz * 2 + cz] = sum / Math.max(1, cnt);
+      }
+    }
+    const med = medianOf(zoneEnergies);
+    let byte = 0;
+    for (let z = 0; z < 8; z++) {
+      if (zoneEnergies[z] > med + 1e-6) byte |= (1 << (7 - z));
+    }
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Computes a 320-bit (`vph1:<80-hex>`) upright spatio-temporal video fingerprint:
+ *   - 192 bits (48 hex): 2D-DCT spatial pHash at canonical clip timestamps [18%, 50%, 82%]
+ *   - 128 bits (32 hex): 16-timeslice × 8-zone moving-foreground trajectory hash
+ *
+ * Invariant to iOS Photos re-muxing, recompression, resolution scaling, and 90°/180°/270° rotation
+ * (once turned upright), while separating distinct sets filmed on the same static tripod!
+ */
+export function computeVideoPerceptualHash(frames, w, h) {
+  const n = frames?.length || 0;
+  if (n < 3 || !(w >= 8 && h >= 8)) return null;
+  const len = w * h;
+  const pick = (frac) => frames[Math.min(n - 1, Math.max(0, Math.round(frac * (n - 1))))];
+
+  const spatialHex = [0.18, 0.50, 0.82].map((f) => dctPHash64Hex(pick(f), w, h)).join('');
+
+  const meanPlane = new Float32Array(len);
+  const sampleCount = Math.min(n, 16);
+  for (let k = 0; k < sampleCount; k++) {
+    const fr = frames[Math.min(n - 1, Math.round((k / Math.max(1, sampleCount - 1)) * (n - 1)))];
+    for (let p = 0; p < len; p++) meanPlane[p] += fr[p];
+  }
+  const inv = 1 / sampleCount;
+  for (let p = 0; p < len; p++) meanPlane[p] *= inv;
+
+  const motionHex = motionTrajectoryHash128Hex(frames, meanPlane, w, h);
+  return `vph1:${spatialHex}${motionHex}`;
+}
+
+/**
+ * Returns Hamming bit distances between two `vph1:<80-hex>` perceptual video hashes.
+ */
+export function videoHashDistance(h1, h2) {
+  if (typeof h1 !== 'string' || typeof h2 !== 'string') return null;
+  if (!h1.startsWith('vph1:') || !h2.startsWith('vph1:')) return null;
+  const a = h1.slice(5).toLowerCase();
+  const b = h2.slice(5).toLowerCase();
+  if (a.length !== 80 || b.length !== 80) return null;
+  let spatialBits = 0;
+  let motionBits = 0;
+  for (let i = 0; i < 80; i++) {
+    const na = parseInt(a[i], 16);
+    const nb = parseInt(b[i], 16);
+    if (Number.isNaN(na) || Number.isNaN(nb)) return null;
+    const bits = NIBBLE_POPCOUNT[na ^ nb];
+    if (i < 48) spatialBits += bits;
+    else motionBits += bits;
+  }
+  const totalBits = spatialBits + motionBits;
+  return {
+    totalBits,
+    spatialBits,
+    motionBits,
+    totalNorm: totalBits / 320,
+    spatialNorm: spatialBits / 192,
+    motionNorm: motionBits / 128,
+  };
+}
+
+/**
+ * Strict physical-video identity check for eval dataset de-duplication (max 1 appearance per video).
+ * Catches both exact byte duplicates (SHA-256) and iOS Photos re-muxed / re-encoded / rotated copies (`vph1`).
+ */
+export function isSameVideoFingerprint(fpA, fpB) {
+  if (!fpA || !fpB) return { match: false, reason: null, distance: null };
+  const dist = videoHashDistance(fpA.pHash, fpB.pHash);
+  if (fpA.sha256 && fpB.sha256 && fpA.sha256 === fpB.sha256) {
+    return { match: true, reason: 'exact_sha256', distance: dist };
+  }
+  if (!dist) return { match: false, reason: null, distance: null };
+
+  const durA = Number(fpA.duration);
+  const durB = Number(fpB.duration);
+  if (Number.isFinite(durA) && Number.isFinite(durB) && durA > 0 && durB > 0) {
+    const maxDurDelta = Math.max(0.35, 0.04 * Math.max(durA, durB));
+    if (Math.abs(durA - durB) > maxDurDelta) {
+      return { match: false, reason: null, distance: dist };
+    }
+  }
+  const arA = fpA.uprightWidth && fpA.uprightHeight ? fpA.uprightWidth / fpA.uprightHeight : null;
+  const arB = fpB.uprightWidth && fpB.uprightHeight ? fpB.uprightWidth / fpB.uprightHeight : null;
+  if (arA && arB && Math.abs(arA - arB) / Math.max(arA, arB) > 0.12) {
+    return { match: false, reason: null, distance: dist };
+  }
+
+  if (dist.spatialBits <= 26 && dist.motionBits <= 22 && dist.totalBits <= 42) {
+    return { match: true, reason: 'perceptual_vph1', distance: dist };
+  }
+  return { match: false, reason: null, distance: dist };
+}
+

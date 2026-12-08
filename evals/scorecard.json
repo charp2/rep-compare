@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-08T19:06:41.304Z",
+  "regressionGateActive": false,
+  "minCasesForRegressionGate": 2,
+  "dedupUniqueVideoAudit": "PASS",
+  "metrics": {
+    "totalCases": 1,
+    "uniqueVideos": 2,
+    "passedCases": 1,
+    "invariantsPassed": 4,
+    "invariantsTotal": 4,
+    "patternAccuracyPct": 100,
+    "fasterRepAccuracyPct": 100,
+    "repStartMAE_ms": 0,
+    "concentricOnsetMAE_ms": 0,
+    "lockoutMAE_ms": 0,
+    "overallMarkerMAE_ms": 0,
+    "maxMarkerError_ms": 0
+  },
+  "cases": {
+    "bench-real-01": {
+      "passed": true,
+      "predicted": {
+        "A": {
+          "pattern": "eccentricFirst",
+          "markers": {
+            "repStart": 0.8369,
+            "concentricOnset": 2.2765,
+            "lockout": 3.9411
+          }
+        },
+        "B": {
+          "pattern": "eccentricFirst",
+          "markers": {
+            "repStart": 0.6519,
+            "concentricOnset": 2.4747,
+            "lockout": 4.3162
+          }
+        },
+        "relativeSpeedRatio": 1.0739,
+        "relativeSpeedBasis": "samePlate",
+        "fasterRep": "b"
+      }
+    }
+  }
+}

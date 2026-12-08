@@ -13,7 +13,7 @@ import {
   drawVideoOriented,
   applyCloudVisionToAnalysis,
   buildVisionPlateCalibration,
-} from './engine.js?v=13';
+} from './engine.js?v=14';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -21,7 +21,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=13';
+} from './player.js?v=14';
 import {
   getApiKey,
   setApiKey,
@@ -31,7 +31,22 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=13';
+} from './load.js?v=14';
+import {
+  FLAG_REASONS,
+  computeFileSha256,
+  generateRunId,
+  getTelemetryConfig,
+  setTelemetryConfig,
+  hasCloudTelemetrySink,
+  recordOrUpdateComparison,
+  flagComparisonRun,
+  getRunRecord,
+  listRecentRuns,
+  syncAllPendingRuns,
+  buildEvalBundleBlob,
+  onTelemetryChange,
+} from './telemetry.js?v=14';
 
 // MARK: - State
 
@@ -39,6 +54,7 @@ const COLOR = { a: '#38BDF8', b: '#F59E0B' };
 const SPEEDS = [0.5, 1, 0.25];
 const SPEED_LABEL = { 0.5: '½×', 1: '1×', 0.25: '¼×' };
 const PANE_GAP = 4; // css px between the two videos
+let pairTokenSeq = 0;
 
 const state = {
   clipA: null,
@@ -53,6 +69,10 @@ const state = {
   jobs: { a: 0, b: 0 },
   exportBlob: null,
   exportExt: 'mp4',
+  currentRunId: null,
+  currentPairKey: null,
+  currentRunFlagged: false,
+  selectedFlagReasons: new Set(),
 };
 
 function offsetKey(profileId) { return `rc_rpe_offset_${profileId}`; }
@@ -260,8 +280,10 @@ async function ingestNow(slot, opts, token) {
     if (fromClip) {
       status('Preparing rep…', 0.05);
       await loadVideo(video, fromClip.objectUrl);
+      const preservedToken = background && getClip(slot)?.pairToken ? getClip(slot).pairToken : ++pairTokenSeq;
       clip = {
         ...fromClip,
+        pairToken: preservedToken,
         slot,
         cache: null,
         ownsUrl: false,
@@ -273,9 +295,15 @@ async function ingestNow(slot, opts, token) {
       clip.markers = { ...clip.detectedReps[clip.selectedRepIndex].markers };
     } else {
       status('Reading video…', 0.03);
+      const existingSlotClip = background ? getClip(slot) : null;
+      const shaPromise = existingSlotClip?.sha256
+        ? Promise.resolve(existingSlotClip.sha256)
+        : computeFileSha256(file);
       const objectUrl = URL.createObjectURL(file);
       await loadVideo(video, objectUrl);
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+      const rawW = video.videoWidth || 1080;
+      const rawH = video.videoHeight || 1920;
       const clipDur = Math.max(0.2, video.duration || 1);
       let analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.48), { rotation, captureVision: true });
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
@@ -306,15 +334,25 @@ async function ingestNow(slot, opts, token) {
         }
       }
       analysis._internal = null; // release grayscale analysis buffers before frame cache decode
+      const sha256 = await shaPromise;
 
       const idx = analysis.selectedRepIndex;
-      const [ow, oh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, analysis.rotation);
+      const [ow, oh] = orientedSize(rawW, rawH, analysis.rotation);
       const resolvedRotSrc = rotation != null
         ? rotationSource
         : (analysis.orientation?.aiAdjusted ? 'ai' : 'auto');
+      const preservedToken = existingSlotClip?.pairToken || ++pairTokenSeq;
       clip = {
+        pairToken: preservedToken,
         slot,
         file,
+        sha256,
+        perceptualHash: analysis.perceptualHash || null,
+        sampleFPS: analysis.sampleFPS || null,
+        trackingSource: analysis.trackingSource || null,
+        rigidDiagnostics: analysis.rigidDiagnostics || null,
+        rawVideoWidth: rawW,
+        rawVideoHeight: rawH,
         objectUrl,
         ownsUrl: true,
         duration: clipDur,
@@ -326,6 +364,7 @@ async function ingestNow(slot, opts, token) {
         motionPattern: analysis.motionPattern,
         liftType: analysis.liftType || null,
         visionApplied: Boolean(analysis.visionApplied),
+        visionReading: preResolvedVision?.status === 'ok' ? preResolvedVision.v : null,
         visionPayload,
         preResolvedVision,
         inFlightVisionPromise,
@@ -493,6 +532,7 @@ function disposeClip(clip) {
 /** Apply a late or post-upload Cloud Vision reading to an already-loaded clip. */
 async function applyLateVisionToClip(clip, v, req) {
   if (!clip || clip.loadReq !== req) return;
+  clip.visionReading = v;
   const keepManual = clip.load?.source === 'manual';
   if (!keepManual) {
     if (v.load) {
@@ -518,13 +558,14 @@ async function applyLateVisionToClip(clip, v, req) {
     const fused = applyCloudVisionToAnalysis({
       rotation: clip.rotation,
       orientation: clip.orientation,
+      perceptualHash: clip.perceptualHash,
       motionPattern: clip.motionPattern,
       flowPoints: clip.flowPoints || clip.points,
       points: clip.points,
       detectedReps: clip.detectedReps,
       selectedRepIndex: clip.selectedRepIndex,
       markers: clip.markers,
-      trackingSource: clip.hasReliableBarTrack ? 'autoBar' : 'autoFlow',
+      trackingSource: clip.trackingSource || (clip.hasReliableBarTrack ? 'autoBar' : 'autoFlow'),
       hasReliableBarTrack: clip.hasReliableBarTrack,
       _internal: null,
     }, { ...v, rotationToUpright: 0 });
@@ -539,6 +580,8 @@ async function applyLateVisionToClip(clip, v, req) {
 
     clip.motionPattern = fused.motionPattern;
     clip.liftType = fused.liftType || clip.liftType;
+    clip.perceptualHash = fused.perceptualHash || clip.perceptualHash;
+    clip.trackingSource = fused.trackingSource || clip.trackingSource;
     clip.visionApplied = true;
     clip.detectedReps = fused.detectedReps.map((r, i) => ({
       ...r,
@@ -657,6 +700,7 @@ function onLoadChanged() {
   updateStats();
   refreshInsights();
   updatePrivacyNote();
+  if (!$('compareView').classList.contains('hidden')) logActiveComparison();
 }
 
 function updatePrivacyNote() {
@@ -672,6 +716,7 @@ function updatePrivacyNote() {
       : 'Enable Cloud Vision AI · precision rep start & plate weight';
     $('setupKeyRemoveBtn').classList.toggle('hidden', !hasKey);
   }
+  updateTelemetryStatusUI();
 }
 
 function updateSameVideoButton() {
@@ -701,6 +746,16 @@ function enterCompare() {
   state.preAnchorOffset = undefined;
   $('anchorToggle').checked = false;
   $('anchorRow').classList.add('hidden');
+
+  const pk = `${state.clipA?.pairToken || 'a'}:${state.clipB?.pairToken || 'b'}`;
+  if (state.currentPairKey !== pk || !state.currentRunId) {
+    state.currentPairKey = pk;
+    state.currentRunId = generateRunId();
+    state.currentRunFlagged = false;
+    state.selectedFlagReasons = new Set();
+  }
+  updateFlagButton();
+
   renderModeBar();
   updateLayoutButton();
   applyLayout();
@@ -708,6 +763,7 @@ function enterCompare() {
   updateRepPickers();
   updateStats();
   updateRotateButtons();
+  logActiveComparison();
   clock.seek(0);
   clock.play(); // canvas playback: no autoplay restrictions, starts instantly
 }
@@ -721,6 +777,7 @@ function refreshCompare() {
   updateStats();
   updateRotateButtons();
   refreshInsights();
+  logActiveComparison();
   clock.seek(0);
   clock.play();
 }
@@ -740,6 +797,10 @@ function initCompare() {
     state.layout = state.layout === 'ghost' ? 'split' : 'ghost';
     updateLayoutButton();
     applyLayout();
+  });
+  $('flagBtn').addEventListener('click', () => {
+    clock.pause();
+    openFlagSheet({ fromCompare: true });
   });
   $('rotA').addEventListener('click', (e) => { e.stopPropagation(); rotateTap('a'); });
   $('rotB').addEventListener('click', (e) => { e.stopPropagation(); rotateTap('b'); });
@@ -813,6 +874,7 @@ function initCompare() {
     $('anchorRow').classList.toggle('hidden', !e.target.checked);
     updateStats();
     refreshInsights();
+    logActiveComparison();
   });
   $('anchorSlider').addEventListener('input', (e) => {
     if (!state.clipA || !state.clipB) return;
@@ -822,17 +884,18 @@ function initCompare() {
     saveSavedOffset(cmp.profile.id, cmp.appliedOffset);
     updateStats();
     refreshInsights();
+    logActiveComparison();
   });
   $('resetCalBtn').addEventListener('click', () => {
     if (!state.clipA || !state.clipB) return;
-    const cmp = currentComparison(null);
-    saveSavedOffset(cmp.profile.id, null);
+    saveSavedOffset(currentComparison(null).profile.id, null);
     state.anchorRPE = null;
     state.preAnchorOffset = undefined;
     $('anchorToggle').checked = false;
     $('anchorRow').classList.add('hidden');
     updateStats();
     refreshInsights();
+    logActiveComparison();
   });
 
   $('exportVideoBtn').addEventListener('click', onExportVideoClick);
@@ -1381,6 +1444,7 @@ async function switchRep(slot, idx, resume) {
     applyLayout();
     rebuildTimeline();
     updateStats();
+    logActiveComparison();
     clock.seek(0);
     if (resume || wasPlaying) clock.play();
   }
@@ -1601,6 +1665,291 @@ async function shareBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+// MARK: - Telemetry & Flagging (Flight Recorder + Eval Flywheel)
+
+function logActiveComparison({ immediateSync = false } = {}) {
+  if (!state.clipA || !state.clipB || !state.currentRunId) return Promise.resolve(null);
+  const cmp = currentComparison();
+  const unit = displayUnit();
+  const eA = e1rmValue(state.clipA, cmp.resolvedRPEA, unit);
+  const eB = e1rmValue(state.clipB, cmp.resolvedRPEB, unit);
+  return recordOrUpdateComparison({
+    runId: state.currentRunId,
+    state,
+    cmp,
+    unit,
+    e1rmA: eA,
+    e1rmB: eB,
+    cloudVisionEnabled: Boolean(getApiKey()),
+    immediateSync,
+  }).catch((err) => {
+    console.warn('[RepCompare] Telemetry log error', err);
+    return null;
+  });
+}
+
+function updateFlagButton() {
+  const btn = $('flagBtn');
+  if (!btn) return;
+  btn.classList.toggle('flagged', Boolean(state.currentRunFlagged));
+  btn.title = state.currentRunFlagged ? 'Flagged for eval (tap to edit)' : 'Flag issue';
+}
+
+function updateTelemetryStatusUI() {
+  const cfg = getTelemetryConfig();
+  const active = hasCloudTelemetrySink(cfg);
+  const pill = $('setupTelemetryBtn');
+  if (pill) {
+    pill.classList.toggle('on', active);
+    $('setupTelemetryLabel').textContent = active ? 'Telemetry · cloud sync' : 'Telemetry · local';
+  }
+  const sinkBadge = $('telemetrySinkBadge');
+  if (sinkBadge) {
+    sinkBadge.textContent = active ? 'Cloud sync on' : 'Local only';
+    sinkBadge.className = `sync-badge${active ? ' ok' : ''}`;
+  }
+  const savedRow = $('telemetrySavedRow');
+  const form = $('telemetryConfigForm');
+  if (savedRow && form) {
+    savedRow.classList.toggle('hidden', !active);
+    form.classList.toggle('hidden', active);
+    if (active) {
+      $('telemetrySavedLabel').textContent = cfg.endpoint
+        ? cfg.endpoint.replace(/^https?:\/\//, '').slice(0, 38)
+        : cfg.ghRepo;
+    }
+  }
+}
+
+async function openFlagSheet({ fromCompare = true } = {}) {
+  const hasActiveRun = Boolean(fromCompare && state.currentRunId && state.clipA && state.clipB);
+  $('flagActiveSection').classList.toggle('hidden', !hasActiveRun);
+  $('flagSheetTitle').textContent = hasActiveRun ? 'Flag comparison' : 'Telemetry & recent runs';
+  $('flagFeedback').classList.add('hidden');
+
+  if (hasActiveRun) {
+    await logActiveComparison({ immediateSync: false });
+    const rec = await getRunRecord(state.currentRunId);
+    const existingFlag = rec?.trace?.flag || null;
+    state.selectedFlagReasons = new Set(existingFlag?.reasons || []);
+    $('flagNoteInput').value = existingFlag?.note || '';
+    $('copyRunIdBtn').textContent = state.currentRunId;
+    $('submitFlagBtn').textContent = existingFlag ? 'Update flag' : 'Flag & save for eval';
+    renderFlagReasonChips();
+    updateActiveRunSyncBadge(rec);
+  }
+
+  updateTelemetryStatusUI();
+  await renderRecentRunsList();
+  openSheet('flagSheet');
+}
+
+function updateActiveRunSyncBadge(rec) {
+  const badge = $('runSyncBadge');
+  if (!badge) return;
+  const synced = Boolean(rec?.sync?.syncedAt && (rec.sync.syncedRev || 0) >= (rec.sync.rev || 1));
+  if (synced) {
+    badge.textContent = 'Synced to cloud ✓';
+    badge.className = 'sync-badge ok';
+  } else if (rec?.sync?.lastError) {
+    badge.textContent = 'Saved locally (sync error)';
+    badge.className = 'sync-badge warn';
+  } else {
+    badge.textContent = hasCloudTelemetrySink() ? 'Syncing…' : 'Logged on device';
+    badge.className = 'sync-badge';
+  }
+}
+
+function renderFlagReasonChips() {
+  const grid = $('flagReasonGrid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  FLAG_REASONS.forEach((r) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.reason = r.id;
+    const on = state.selectedFlagReasons.has(r.id);
+    b.className = `flag-chip${on ? ' active' : ''}`;
+    b.setAttribute('aria-pressed', String(on));
+    b.textContent = r.label;
+    b.addEventListener('click', () => {
+      if (state.selectedFlagReasons.has(r.id)) state.selectedFlagReasons.delete(r.id);
+      else state.selectedFlagReasons.add(r.id);
+      renderFlagReasonChips();
+    });
+    grid.appendChild(b);
+  });
+}
+
+async function renderRecentRunsList() {
+  const wrap = $('recentRunsList');
+  if (!wrap) return;
+  const runs = await listRecentRuns(8);
+  $('recentRunsCount').textContent = String(runs.length);
+  wrap.innerHTML = '';
+  if (runs.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'sheet-note small';
+    empty.textContent = 'No comparisons logged yet on this device.';
+    wrap.appendChild(empty);
+    return;
+  }
+  runs.forEach((r) => {
+    const row = document.createElement('div');
+    row.className = 'recent-run-row';
+
+    const main = document.createElement('div');
+    main.className = 'recent-run-main';
+
+    const top = document.createElement('div');
+    top.className = 'recent-run-id mono';
+    const idSpan = document.createElement('span');
+    idSpan.textContent = r.runId;
+    top.appendChild(idSpan);
+    if (r.flagged) {
+      const f = document.createElement('span');
+      f.className = 'recent-run-flag';
+      f.textContent = '⚑';
+      top.appendChild(f);
+    }
+
+    const sub = document.createElement('div');
+    sub.className = 'recent-run-sub';
+    const rpeTxt = r.rpeA != null && r.rpeB != null ? `RPE ${r.rpeA.toFixed(1)} vs ${r.rpeB.toFixed(1)}` : '—';
+    const syncTxt = r.synced ? 'Cloud ✓' : (r.syncError ? 'Local (retry)' : 'Local');
+    sub.textContent = `${rpeTxt} · ${syncTxt}${r.flagReasons?.length ? ` · ${r.flagReasons.join(', ')}` : ''}`;
+
+    main.appendChild(top);
+    main.appendChild(sub);
+
+    const dlBtn = document.createElement('button');
+    dlBtn.type = 'button';
+    dlBtn.className = 'link-btn';
+    dlBtn.textContent = 'Bundle';
+    dlBtn.addEventListener('click', async () => {
+      const blob = await buildEvalBundleBlob(r.runId);
+      if (blob) await shareBlob(blob, `${r.runId}.repcompare-eval.json`);
+    });
+
+    row.appendChild(main);
+    row.appendChild(dlBtn);
+    wrap.appendChild(row);
+  });
+}
+
+function initFlagAndTelemetry() {
+  $('setupTelemetryBtn')?.addEventListener('click', () => openFlagSheet({ fromCompare: false }));
+
+  $('copyRunIdBtn')?.addEventListener('click', async () => {
+    if (!state.currentRunId) return;
+    try {
+      await navigator.clipboard?.writeText(state.currentRunId);
+      $('copyRunIdBtn').textContent = `${state.currentRunId} ✓`;
+      setTimeout(() => {
+        if ($('copyRunIdBtn') && state.currentRunId) $('copyRunIdBtn').textContent = state.currentRunId;
+      }, 1200);
+    } catch { /* ignore */ }
+  });
+
+  $('submitFlagBtn')?.addEventListener('click', async () => {
+    if (!state.currentRunId) return;
+    $('submitFlagBtn').disabled = true;
+    try {
+      await logActiveComparison({ immediateSync: false });
+      const sample = state.timeline ? state.timeline.sample(clock.time) : null;
+      const reasons = [...state.selectedFlagReasons];
+      const note = $('flagNoteInput').value.trim();
+      const { record, syncResult } = await flagComparisonRun(state.currentRunId, {
+        reasons: reasons.length ? reasons : ['unspecified'],
+        note,
+        playheadMasterTime: clock.time,
+        clipTimeA: sample?.timeA ?? null,
+        clipTimeB: sample?.timeB ?? null,
+        mode: state.mode,
+        layout: state.panes?.kind || state.layout,
+      });
+      state.currentRunFlagged = true;
+      updateFlagButton();
+      updateActiveRunSyncBadge(record);
+      const fb = $('flagFeedback');
+      fb.classList.remove('hidden', 'warn');
+      if (syncResult.synced) {
+        fb.textContent = `✓ Flagged ${state.currentRunId} & synced to cloud telemetry.`;
+      } else if (hasCloudTelemetrySink()) {
+        fb.classList.add('warn');
+        fb.textContent = `Flagged locally (${syncResult.error || 'cloud sync pending'}). You can also share the eval bundle below.`;
+      } else {
+        fb.textContent = `✓ Flagged ${state.currentRunId} on device. Connect cloud sync below or tap Share eval bundle.`;
+      }
+      $('submitFlagBtn').textContent = 'Update flag';
+      await renderRecentRunsList();
+    } finally {
+      $('submitFlagBtn').disabled = false;
+    }
+  });
+
+  $('exportBundleBtn')?.addEventListener('click', async () => {
+    if (!state.currentRunId) return;
+    await logActiveComparison({ immediateSync: false });
+    const blob = await buildEvalBundleBlob(state.currentRunId);
+    if (blob) await shareBlob(blob, `${state.currentRunId}.repcompare-eval.json`);
+  });
+
+  $('telemetrySaveBtn')?.addEventListener('click', async () => {
+    const ghToken = $('telemetryTokenInput').value.trim();
+    const ghRepo = $('telemetryRepoInput').value.trim();
+    const endpoint = $('telemetryEndpointInput').value.trim();
+    if (!ghToken && !endpoint) return;
+    setTelemetryConfig({
+      ghToken: ghToken || undefined,
+      ghRepo: ghRepo || undefined,
+      endpoint: endpoint || undefined,
+    });
+    $('telemetryTokenInput').value = '';
+    updateTelemetryStatusUI();
+    const statusEl = $('telemetrySyncStatus');
+    statusEl.textContent = 'Syncing logged comparisons…';
+    statusEl.classList.remove('hidden');
+    const res = await syncAllPendingRuns();
+    statusEl.textContent = res.failed
+      ? `Synced ${res.synced}/${res.total} runs (${res.lastError || 'check token permissions'}).`
+      : `✓ Connected (${res.synced} queued comparison${res.synced === 1 ? '' : 's'} synced).`;
+    if (state.currentRunId) updateActiveRunSyncBadge(await getRunRecord(state.currentRunId));
+    await renderRecentRunsList();
+  });
+
+  $('syncPendingBtn')?.addEventListener('click', async () => {
+    const statusEl = $('telemetrySyncStatus');
+    statusEl.textContent = 'Syncing pending runs…';
+    statusEl.classList.remove('hidden');
+    const res = await syncAllPendingRuns();
+    statusEl.textContent = res.failed
+      ? `Synced ${res.synced}/${res.total} (${res.lastError || 'sync error'}).`
+      : (res.total === 0 ? '✓ All comparisons already synced.' : `✓ Synced ${res.synced} comparison${res.synced === 1 ? '' : 's'}.`);
+    if (state.currentRunId) updateActiveRunSyncBadge(await getRunRecord(state.currentRunId));
+    await renderRecentRunsList();
+  });
+
+  $('telemetryClearBtn')?.addEventListener('click', () => {
+    setTelemetryConfig({ ghToken: '', ghRepo: '', endpoint: '' });
+    $('telemetrySyncStatus').classList.add('hidden');
+    updateTelemetryStatusUI();
+  });
+
+  onTelemetryChange(async () => {
+    updateTelemetryStatusUI();
+    if (!$('flagSheet').classList.contains('hidden')) {
+      if (state.currentRunId) updateActiveRunSyncBadge(await getRunRecord(state.currentRunId));
+      await renderRecentRunsList();
+    }
+  });
+
+  renderFlagReasonChips();
+  updateTelemetryStatusUI();
+  // Quietly flush any offline-queued comparisons from prior sessions if a cloud sink is active.
+  if (hasCloudTelemetrySink()) setTimeout(() => { syncAllPendingRuns().catch(() => {}); }, 1800);
+}
+
 // MARK: - Helpers
 
 function openSheet(id) { $(id).classList.remove('hidden'); }
@@ -1610,8 +1959,29 @@ function setClip(slot, clip) { if (slot === 'a') state.clipA = clip; else state.
 function signed(v) { return `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}s`; }
 
 // Exposed for automated verification only
-window.__rc = { state, clock, getClip, aspectFitRect, roiFor, computePanes, compositeLayout, renderComposite, reorient, applyLayout };
+window.__rc = {
+  state,
+  clock,
+  getClip,
+  aspectFitRect,
+  roiFor,
+  computePanes,
+  compositeLayout,
+  renderComposite,
+  reorient,
+  applyLayout,
+  telemetry: {
+    listRecentRuns,
+    getRunRecord,
+    flagComparisonRun,
+    syncAllPendingRuns,
+    getTelemetryConfig,
+    setTelemetryConfig,
+    buildEvalBundleBlob,
+  },
+};
 
 initSetup();
 initCompare();
 initLoadCard();
+initFlagAndTelemetry();

@@ -29,3 +29,17 @@ Free, zero-login, 100% on-device. **Pick two lift videos — that's it.** RepCom
 ## Playback
 Every rep plays in full from start to lockout in every mode; the faster rep holds on its first/last frame while the other finishes.
 Each rep window is decoded once into memory and both clips are drawn from a single clock, so loops are seamless, both clips stay frame-locked, and slow motion and scrubbing are instant. No `<video>` seeking happens during playback.
+
+## Flight-Recorder Telemetry, Flagging & Autonomous Evals Flywheel
+- **Always-on flight recorder (`IndexedDB` `rc_telemetry_db`):** every comparison automatically logs a diagnostic `ComparisonTrace` (cryptographic `SHA-256` + 320-bit upright spatio-temporal perceptual video hash `vph1`, full bar/optical-flow kinematic time-series, plate calibration, Cloud Vision output, RPE/e1RM comparison metrics, and compact 20-tile `#01..#20` storyboards) with zero latency impact.
+- **1-tap `⚑` Flag & Private Cloud Sync:** tap the flag icon on Compare to tag what looked off (`Start / lift-off off`, `Lockout off`, `Wrong rep`, `Bar speed / RPE off`, `Rotation / crop`, `Plate load / e1RM`) + optional note, or export a `.repcompare-eval.json` bundle via iOS Share. Connecting a fine-grained GitHub token scoped to private repo `charp2/rep-compare-telemetry` (or a [`telemetry-worker/`](./telemetry-worker/README.md) ingest Worker URL) streams every comparison and flagged issue automatically in the background.
+- **Deduplicated Evals & `2+` Regression Gate (`scripts/evals.mjs`):**
+  ```bash
+  node scripts/evals.mjs pull                         # pull flagged & recent runs from charp2/rep-compare-telemetry
+  node scripts/evals.mjs inspect latest-flagged       # inspect kinematics, markers & extracted 20-tile storyboards
+  node scripts/evals.mjs promote <runId> --id <slug> --gt-a s,o,l --gt-b s,o,l
+  node scripts/evals.mjs dedup-check                  # verify max 1 appearance per physical video across all evals
+  node scripts/evals.mjs run --gate                   # replay eval dataset + core invariants & enforce 2+ regression gate
+  ```
+  `promote` and `run --gate` enforce **at most 1 appearance per physical video** across the entire eval dataset (catching both exact byte matches and iOS Photos re-muxed / re-encoded / 90°–270° rotated copies).
+

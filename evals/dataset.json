@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "description": "RepCompare deduplicated eval dataset. Strict invariant: max 1 appearance per physical video across the entire dataset (enforced via SHA-256 + 320-bit upright spatio-temporal perceptual hash vph1).",
+  "updatedAt": "2026-12-08T19:06:40.242Z",
+  "minCasesForRegressionGate": 2,
+  "cases": [
+    {
+      "id": "bench-real-01",
+      "file": "cases/bench-real-01.json",
+      "sourceRunId": "rc_20261208_190602_1e41",
+      "addedAt": "2026-12-08T19:06:39.387Z",
+      "sameVideo": false,
+      "videos": [
+        {
+          "slot": "a",
+          "sha256": "d44045b7ceb3d0e8ce2977623648e0b91659a565f83fc14313626d69a9ef55e0",
+          "pHash": "vph1:78f0316a5a959a4d78f0366a5ab58a4578f0356a5a949a6535353535353535353535353535353535",
+          "duration": 5.2067,
+          "uprightWidth": 720,
+          "uprightHeight": 1280,
+          "rotation": 0,
+          "rotationSource": "auto"
+        },
+        {
+          "slot": "b",
+          "sha256": "9744e3257e1994fa96c3536b24dc876cae6ad370b80aa6bf041e00f840d93224",
+          "pHash": "vph1:6fda514790a447b26f9a514790a557926fda516790a447b01d1d3c3c3c3c3c3c3c1d3c3c3c3c3c3c",
+          "duration": 5.365,
+          "uprightWidth": 720,
+          "uprightHeight": 1280,
+          "rotation": 0,
+          "rotationSource": "auto"
+        }
+      ],
+      "tags": [
+        "bench_press",
+        "eccentricFirst",
+        "samePlate"
+      ]
+    }
+  ],
+  "uniqueVideoCount": 2
+}
