@@ -1,5 +1,4 @@
 import {
-  ALIGNMENT_MODES,
   getRepAnchors,
   buildTimeline,
   compareMetrics,
@@ -13,7 +12,7 @@ import {
   drawVideoOriented,
   applyCloudVisionToAnalysis,
   buildVisionPlateCalibration,
-} from './engine.js?v=14';
+} from './engine.js?v=15';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -21,7 +20,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=14';
+} from './player.js?v=15';
 import {
   getApiKey,
   setApiKey,
@@ -31,7 +30,7 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=14';
+} from './load.js?v=15';
 import {
   FLAG_REASONS,
   computeFileSha256,
@@ -46,7 +45,7 @@ import {
   syncAllPendingRuns,
   buildEvalBundleBlob,
   onTelemetryChange,
-} from './telemetry.js?v=14';
+} from './telemetry.js?v=15';
 
 // MARK: - State
 
@@ -756,7 +755,6 @@ function enterCompare() {
   }
   updateFlagButton();
 
-  renderModeBar();
   updateLayoutButton();
   applyLayout();
   rebuildTimeline();
@@ -1029,35 +1027,16 @@ function setPaneBusy(slot, text) {
   el.classList.toggle('hidden', !text);
 }
 
-function renderModeBar() {
-  const bar = $('modeBar');
-  bar.innerHTML = '';
-  ALIGNMENT_MODES.forEach((m) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.role = 'tab';
-    b.className = `seg${state.mode === m.id ? ' active' : ''}`;
-    b.textContent = m.shortTitle;
-    b.setAttribute('aria-selected', String(state.mode === m.id));
-    b.addEventListener('click', () => {
-      if (state.mode === m.id) return;
-      state.mode = m.id;
-      renderModeBar();
-      rebuildTimeline();
-      clock.seek(0);
-      clock.play();
-    });
-    bar.appendChild(b);
-  });
-}
-
 function rebuildTimeline() {
   if (!state.clipA || !state.clipB) return;
-  state.timeline = buildTimeline(state.clipA, state.clipB, state.mode);
+  state.mode = 'concentricOnset';
+  state.timeline = buildTimeline(state.clipA, state.clipB, 'concentricOnset');
   clock.setDuration(state.timeline.duration);
   const tickPct = (state.timeline.syncAnchorMasterTime / state.timeline.duration) * 100;
   $('scrubTick').style.left = `${tickPct}%`;
-  $('scrubTick').classList.toggle('hidden', state.mode === 'phaseNormalized');
+  // Show the turnaround tick only when there is an eccentric descent before the upward lift
+  // (squat/bench); on deadlifts, lift-off is already t = 0% at the left edge.
+  $('scrubTick').classList.toggle('hidden', tickPct <= 1.5);
 }
 
 // MARK: - Rendering (pure function of master time)
@@ -1132,7 +1111,7 @@ function setChip(el, rel, elapsed, finished, slot) {
 // MARK: - Speed & RPE (always on screen)
 
 function speedText(m) {
-  return m.meanConcentricVelocity != null ? `${m.meanConcentricVelocity.toFixed(2)} m/s` : `${m.concentricDuration.toFixed(2)} s drive`;
+  return m.meanConcentricVelocity != null ? `${m.meanConcentricVelocity.toFixed(2)} m/s` : `${m.concentricDuration.toFixed(2)} s lift`;
 }
 
 function updateStats() {
@@ -1142,8 +1121,8 @@ function updateStats() {
   $('rpeA').textContent = cmp.resolvedRPEA.toFixed(1);
   $('rpeB').textContent = cmp.resolvedRPEB.toFixed(1);
   // Only show m/s when BOTH clips were measured, so the two numbers are comparable.
-  $('speedA').textContent = cmp.bothMetric ? speedText(mA) : `${mA.concentricDuration.toFixed(2)} s drive`;
-  $('speedB').textContent = cmp.bothMetric ? speedText(mB) : `${mB.concentricDuration.toFixed(2)} s drive`;
+  $('speedA').textContent = cmp.bothMetric ? speedText(mA) : `${mA.concentricDuration.toFixed(2)} s lift`;
+  $('speedB').textContent = cmp.bothMetric ? speedText(mB) : `${mB.concentricDuration.toFixed(2)} s lift`;
 
   const d = cmp.deltaRPE;
   $('deltaMain').textContent = Math.abs(d) < 0.25 ? '≈ same' : `B ${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}`;
@@ -1182,16 +1161,16 @@ function refreshInsights() {
   if (cmp.relativeSpeedBasis === 'samePlate') {
     notes.push(`Relative bar speed is calculated mathematically assuming matching outer plates across A & B (A ${mA.meanVelocityPlates.toFixed(2)} vs B ${mB.meanVelocityPlates.toFixed(2)} plate-Ø/s; bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
   } else if (cmp.relativeSpeedBasis === 'sameCamera') {
-    notes.push('Both reps share the same camera & plates, so relative bar speed is exact from tracked bar displacement ÷ drive time.');
+    notes.push('Both reps share the same camera & plates, so relative bar speed is exact from tracked bar travel ÷ ascent time.');
   } else {
-    notes.push('A clear outer plate wasn\u2019t visible in both clips, so relative speed is estimated from drive duration.');
+    notes.push('A clear outer plate wasn\u2019t visible in both clips, so relative speed is estimated from ascent duration.');
   }
   const calSuffix = cmp.isAnchored
     ? ', calibrated to your Rep A RPE'
     : (cmp.isPersonalized ? ', personalized to you' : '');
-  notes.push(`RPE is estimated from mean drive speed with a trained ${cmp.profile.label} velocity profile${calSuffix}.`);
+  notes.push(`RPE is estimated from mean upward bar speed with a trained ${cmp.profile.label} velocity profile${calSuffix}.`);
   $('insightNote').textContent = notes.join(' ');
-  $('chartTitle').textContent = cmp.bothMetric ? 'Bar speed through the drive (m/s)' : 'Relative bar speed through the drive';
+  $('chartTitle').textContent = cmp.bothMetric ? 'Upward bar speed (m/s)' : 'Relative upward bar speed';
 
   const saved = loadSavedOffset(cmp.profile.id);
   const showSaved = saved != null && Math.abs(saved) >= 0.05 && !cmp.isAnchored;
@@ -1213,7 +1192,7 @@ function refreshInsights() {
     ['RPE (est.)', cmp.resolvedRPEA.toFixed(1), cmp.resolvedRPEB.toFixed(1)],
     ['Load', loadCell(state.clipA), loadCell(state.clipB)],
     ['Est. max', maxCell(state.clipA, cmp.resolvedRPEA), maxCell(state.clipB, cmp.resolvedRPEB)],
-    ['Drive time', `${mA.concentricDuration.toFixed(2)} s`, `${mB.concentricDuration.toFixed(2)} s`],
+    ['Ascent time', `${mA.concentricDuration.toFixed(2)} s`, `${mB.concentricDuration.toFixed(2)} s`],
     ['Relative speed', '1.00×', relB],
   ];
   if (state.clipA.motionPattern !== 'concentricFirst' && state.clipB.motionPattern !== 'concentricFirst') {
@@ -1554,7 +1533,7 @@ function renderComposite(ctx, L, t) {
     ctx.fillText(`RPE ${rpe.toFixed(1)}`, x, y0 + 96);
     ctx.fillStyle = '#939CAD';
     ctx.font = '600 22px "JetBrains Mono", monospace';
-    ctx.fillText(cmp.bothMetric ? speedText(m) : `${m.concentricDuration.toFixed(2)} s drive`, x, y0 + 130);
+    ctx.fillText(cmp.bothMetric ? speedText(m) : `${m.concentricDuration.toFixed(2)} s lift`, x, y0 + 130);
     if (max != null) {
       ctx.fillStyle = '#F3F5F8';
       ctx.font = '700 24px "JetBrains Mono", monospace';

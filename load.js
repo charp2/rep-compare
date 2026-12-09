@@ -11,7 +11,7 @@
  * The raw video file never leaves the device.
  */
 
-import { orientedSize, drawVideoOriented } from './engine.js?v=14';
+import { orientedSize, drawVideoOriented } from './engine.js?v=15';
 
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';

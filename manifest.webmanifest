@@ -1,7 +1,7 @@
 {
   "name": "RepCompare",
   "short_name": "RepCompare",
-  "description": "Pick two lift videos. RepCompare finds the rep, syncs the drives, and shows bar speed & RPE — on-device.",
+  "description": "Pick two lift videos. RepCompare finds the rep, lines up both lifts, and shows bar speed & RPE — on-device.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

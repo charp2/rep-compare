@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>RepCompare — Two reps, side by side, with bar speed &amp; RPE</title>
-  <meta name="description" content="Upload two lift videos. RepCompare finds the rep, syncs both drives, measures bar speed from the plate, and estimates RPE — 100% on your phone." />
+  <meta name="description" content="Upload two lift videos. RepCompare finds the rep, lines up both lifts, measures bar speed from the plate, and estimates RPE — 100% on your phone." />
   <meta name="theme-color" content="#0B0D11" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=14" />
+  <link rel="stylesheet" href="./styles.css?v=15" />
 </head>
 <body>
   <main class="app-shell">
@@ -22,7 +22,7 @@
     <section id="setupView" class="setup-view" aria-label="Choose two lift videos">
       <header class="brand">
         <h1>RepCompare</h1>
-        <p>Select both lift videos at once. We find the reps, sync the drives, and calculate bar speed &amp; RPE.</p>
+        <p>Select both lift videos at once. We find the reps, sync the lifts, and calculate bar speed &amp; RPE.</p>
       </header>
 
       <label id="pickBothBtn" class="pick-both-btn" for="fileInputBoth">
@@ -100,9 +100,11 @@
     <!-- ==================== COMPARE ==================== -->
     <section id="compareView" class="compare-view hidden" aria-label="Synced comparison">
       <header class="top-bar">
-        <button id="newBtn" class="icon-btn" aria-label="New comparison">‹</button>
-        <div id="modeBar" class="segmented" role="tablist" aria-label="Sync"></div>
-        <button id="shareBtn" class="icon-btn" aria-label="Share" title="Share">
+        <button id="newBtn" class="top-nav-btn" type="button" aria-label="New comparison">
+          <span class="top-back-chevron" aria-hidden="true">‹</span>
+          <span>Videos</span>
+        </button>
+        <button id="shareBtn" class="icon-btn" type="button" aria-label="Share" title="Share">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </header>
@@ -193,7 +195,7 @@
 
       <div class="chart-wrap">
         <div class="chart-head">
-          <span id="chartTitle">Bar speed through the drive</span>
+          <span id="chartTitle">Upward bar speed</span>
           <span class="legend"><span class="dot a"></span>A <span class="dot b"></span>B</span>
         </div>
         <canvas id="chart" class="chart"></canvas>
@@ -339,6 +341,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=14"></script>
+  <script type="module" src="./app.js?v=15"></script>
 </body>
 </html>

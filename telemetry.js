@@ -16,7 +16,7 @@
  *     directly into `node scripts/evals.mjs promote`.
  */
 
-export const APP_VERSION = 'v14';
+export const APP_VERSION = 'v15';
 export const TELEMETRY_SCHEMA_VERSION = 1;
 export const DEFAULT_TELEMETRY_REPO = 'charp2/rep-compare-telemetry';
 export const DEFAULT_TELEMETRY_ENDPOINT = '';
