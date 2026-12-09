@@ -957,6 +957,64 @@ function runCoreInvariants() {
     );
   }
 
+  // 5. Sumo deadlift with exaggerated lean-back vs Conventional deadlift: stops before lean-back, uses interior frames, and rates faster Sumo rep lower RPE!
+  {
+    const fps = 24;
+    const sumoPtsRaw = [];
+    for (let i = 0; i <= Math.round(2.8 * fps); i++) {
+      const t = i / fps;
+      // Sumo: 0.40 m (= 0.889 plates -> 0.249 normY at plateNorm=0.28) pulled cleanly in 0.78s (0.80->1.58s),
+      // followed by 0.50s exaggerated backward torso lean (1.58->2.08s) creeping +8.5% vertically & +0.055 horizontally.
+      const mainPull = 0.249 * smoothRamp(t, 0.80, 1.58);
+      const leanCreep = 0.021 * smoothRamp(t, 1.58, 2.08);
+      const horizLean = 0.055 * smoothRamp(t, 1.56, 2.08);
+      sumoPtsRaw.push({ time: t, x: 0.48 + horizLean, y: 0.22 + mainPull + leanCreep, confidence: 0.95 });
+    }
+    const sumoPts = enrichTrackPoints(sumoPtsRaw, fps);
+    const sumoReps = refineFloorStartReps(detectReps(sumoPts, 'concentricFirst', 2.8), sumoPts, 2.8);
+    const sumoM = sumoReps[primaryRepIndex(sumoReps)].markers;
+
+    // Conventional B: 0.54 m (= 1.20 plates -> 0.336 normY at plateNorm=0.28) pulled in 0.98s (0.80->1.78s).
+    const convPts = makeSynthPoints(2.8, fps, (t) => 0.20 + 0.336 * smoothRamp(t, 0.80, 1.78));
+    const convReps = refineFloorStartReps(detectReps(convPts, 'concentricFirst', 2.8), convPts, 2.8);
+    const convM = convReps[primaryRepIndex(convReps)].markers;
+
+    const mkCal = (romPlates) => ({
+      source: 'auto',
+      normHeight: 0.28,
+      plateUnitsPerNormY: 1 / 0.28,
+      romPlates,
+      plateDiameterMeters: 0.45,
+      metersPerNormY: 0.45 / 0.28,
+      romMeters: romPlates * 0.45,
+      confidence: 0.9,
+    });
+    const clipSumoA = {
+      duration: 2.8,
+      motionPattern: 'concentricFirst',
+      hasReliableBarTrack: true,
+      points: sumoPts,
+      markers: sumoM,
+      plateCalibration: mkCal(0.889),
+    };
+    const clipConvB = {
+      duration: 2.8,
+      motionPattern: 'concentricFirst',
+      hasReliableBarTrack: true,
+      points: convPts,
+      markers: convM,
+      plateCalibration: mkCal(1.20),
+    };
+    const cmp = compareMetrics(clipSumoA, clipConvB);
+    assert(
+      'sumo_leanback_and_rom_fairness',
+      Math.abs(sumoM.lockout - 1.58) <= 0.11
+        && cmp.rawRPEA < cmp.rawRPEB
+        && cmp.effortSpeedChangePct < -4,
+      `sumoLock=${sumoM.lockout.toFixed(2)}s (exp ~1.58s, not 2.08s) rawRPE=${cmp.rawRPEA.toFixed(2)} vs ${cmp.rawRPEB.toFixed(2)} effortDelta=${cmp.effortSpeedChangePct.toFixed(1)}%`
+    );
+  }
+
   return checks;
 }
 

@@ -12,7 +12,7 @@ import {
   drawVideoOriented,
   applyCloudVisionToAnalysis,
   buildVisionPlateCalibration,
-} from './engine.js?v=15';
+} from './engine.js?v=16';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -20,7 +20,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=15';
+} from './player.js?v=16';
 import {
   getApiKey,
   setApiKey,
@@ -30,7 +30,7 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=15';
+} from './load.js?v=16';
 import {
   FLAG_REASONS,
   computeFileSha256,
@@ -45,7 +45,7 @@ import {
   syncAllPendingRuns,
   buildEvalBundleBlob,
   onTelemetryChange,
-} from './telemetry.js?v=15';
+} from './telemetry.js?v=16';
 
 // MARK: - State
 
@@ -1126,8 +1126,11 @@ function updateStats() {
 
   const d = cmp.deltaRPE;
   $('deltaMain').textContent = Math.abs(d) < 0.25 ? '≈ same' : `B ${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}`;
-  const pct = cmp.relativeSpeedChangePct;
-  $('deltaSub').textContent = Math.abs(pct) < 2 ? 'same speed' : `B ${Math.abs(pct).toFixed(0)}% ${pct > 0 ? 'faster' : 'slower'}`;
+  const useRomAdj = (cmp.romDiffPct || 0) >= 14;
+  const pct = useRomAdj ? cmp.effortSpeedChangePct : cmp.relativeSpeedChangePct;
+  $('deltaSub').textContent = Math.abs(pct) < 2
+    ? (useRomAdj ? 'same effort' : 'same speed')
+    : `B ${Math.abs(pct).toFixed(0)}% ${pct > 0 ? 'faster' : 'slower'}`;
 
   const unit = displayUnit();
   setE1rmLine($('e1rmA'), state.clipA, cmp.resolvedRPEA, unit);
@@ -1165,10 +1168,13 @@ function refreshInsights() {
   } else {
     notes.push('A clear outer plate wasn\u2019t visible in both clips, so relative speed is estimated from ascent duration.');
   }
+  if ((cmp.romDiffPct || 0) >= 14) {
+    notes.push(`Bar travel differs by ${Math.round(cmp.romDiffPct)}% (e.g. stance or grip width), so RPE normalizes speed for range of motion.`);
+  }
   const calSuffix = cmp.isAnchored
     ? ', calibrated to your Rep A RPE'
     : (cmp.isPersonalized ? ', personalized to you' : '');
-  notes.push(`RPE is estimated from mean upward bar speed with a trained ${cmp.profile.label} velocity profile${calSuffix}.`);
+  notes.push(`RPE is estimated from upward bar kinematics across the full lift with a trained ${cmp.profile.label} velocity profile${calSuffix}.`);
   $('insightNote').textContent = notes.join(' ');
   $('chartTitle').textContent = cmp.bothMetric ? 'Upward bar speed (m/s)' : 'Relative upward bar speed';
 
@@ -1195,6 +1201,13 @@ function refreshInsights() {
     ['Ascent time', `${mA.concentricDuration.toFixed(2)} s`, `${mB.concentricDuration.toFixed(2)} s`],
     ['Relative speed', '1.00×', relB],
   ];
+  if ((cmp.romDiffPct || 0) >= 14) {
+    const effPct = cmp.effortSpeedChangePct;
+    const effB = Math.abs(effPct) < 0.5
+      ? '1.00× (same)'
+      : `${cmp.effortSpeedRatio.toFixed(2)}× (${effPct > 0 ? '+' : '−'}${Math.abs(effPct).toFixed(0)}%)`;
+    rows.push(['ROM-adj. speed', '1.00×', effB]);
+  }
   if (state.clipA.motionPattern !== 'concentricFirst' && state.clipB.motionPattern !== 'concentricFirst') {
     rows.push(['Descent time', `${mA.eccentricDuration.toFixed(2)} s`, `${mB.eccentricDuration.toFixed(2)} s`]);
   }

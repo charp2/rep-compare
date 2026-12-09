@@ -644,6 +644,7 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
   if (n < 4) return Math.max(onsetTime + 0.12, boundTime);
   const K = buildKinematicTrace(points);
   const { times, smoothYs, macroVs, yTight, vStep, tMid, kShort, kMed, baseNoiseV, forwardVel, backwardVel } = K;
+  const xsTight = median3Filter(points.map((p) => (Number.isFinite(p.x) ? p.x : 0.5)));
 
   const iOnset = firstIndexAtOrAfter(times, onsetTime);
   const iBound = Math.max(iOnset + 1, lastIndexAtOrBefore(times, boundTime));
@@ -680,6 +681,27 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
   }
   if (!(peakV > 1e-4)) return Math.max(onsetTime + 0.12, times[iConEnd]);
 
+  // Core transit velocity across interior lift frames [15% -> 80% of rise]: immune to start/end tails.
+  const y15 = baseY + conRise * 0.15;
+  const y80 = baseY + conRise * 0.80;
+  let t15 = times[iOnset];
+  let t80 = times[iConEnd];
+  for (let i = iOnset + 1; i <= iConEnd; i++) {
+    if (yTight[i - 1] < y15 && yTight[i] >= y15) {
+      const f = (y15 - yTight[i - 1]) / Math.max(1e-6, yTight[i] - yTight[i - 1]);
+      t15 = times[i - 1] + f * (times[i] - times[i - 1]);
+      break;
+    }
+  }
+  for (let i = iOnset + 1; i <= iConEnd; i++) {
+    if (yTight[i - 1] < y80 && yTight[i] >= y80) {
+      const f = (y80 - yTight[i - 1]) / Math.max(1e-6, yTight[i] - yTight[i - 1]);
+      t80 = times[i - 1] + f * (times[i] - times[i - 1]);
+      break;
+    }
+  }
+  const vCore = t80 > t15 + 0.04 ? (0.65 * conRise) / (t80 - t15) : peakV * 0.60;
+
   const noiseV = Math.min(peakV * 0.07, baseNoiseV);
   const stopVel = Math.max(peakV * 0.05, noiseV * 1.6, 0.006);
 
@@ -687,27 +709,81 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
     ? Math.min(minTopY, baseY + conRise * 0.72)
     : baseY + conRise * 0.68;
 
+  let iTopReach = iConEnd;
+  const topReachY = baseY + conRise * 0.985;
+  for (let i = iOnset + 1; i <= iConEnd; i++) {
+    if (yTight[i] >= topReachY) {
+      iTopReach = i;
+      break;
+    }
+  }
+
   let lockIdx = iConEnd;
   for (let k = iOnset + 1; k <= iConEnd; k++) {
     if (yTight[k] < floorGateY) continue;
     const vSh = forwardVel(k, kShort);
     const vMd = forwardVel(k, kMed);
     const stepHere = k < n - 1 ? vStep[k] : 0;
-    const arrested = vSh <= stopVel && (vMd <= stopVel * 1.15 || stepHere <= 0);
-    if (!arrested) continue;
+    const fracRise = (yTight[k] - baseY) / conRise;
+
+    const strictArrest = vSh <= stopVel && (vMd <= stopVel * 1.15 || stepHere <= 0);
+
+    // Smooth post-extension lean-back check (>= 89% height): vertical drive has collapsed into a slow
+    // backward torso lean without necessarily hitting v = 0 first. Measure to `iTopReach` (not `iConEnd`)
+    // so a static standing hold at the top never looks like a long creep tail!
+    let leanBackArrest = false;
+    if (!strictArrest && fracRise >= 0.89 && k < iTopReach) {
+      const remRise = Math.max(0, yTight[iTopReach] - yTight[k]);
+      const remHoriz = Math.abs(xsTight[iTopReach] - xsTight[k]);
+      const remTime = Math.max(1e-3, times[iTopReach] - times[k]);
+      const elapsedPull = Math.max(0.12, times[k] - times[iOnset]);
+      let maxRemV = 0;
+      for (let m = k; m < iTopReach; m++) maxRemV = Math.max(maxRemV, forwardVel(m, kShort));
+
+      // Cue A (2D): horizontal backward lean dominates remaining tiny vertical drift at low vertical speed.
+      const horizLeanDominated = remHoriz >= Math.max(0.014, remRise * 0.95)
+        && vSh <= Math.min(peakV * 0.18, vCore * 0.25)
+        && maxRemV <= Math.min(peakV * 0.20, vCore * 0.28);
+
+      // Cue B (1D): >= 90% of vertical pull is done, speed has collapsed < 12.5% peakV & < 17.5% vCore,
+      // and the tiny <= 10% tail drags out >= 38% of the entire main pull duration without re-accelerating.
+      const tailCreepCollapse = fracRise >= 0.90
+        && vSh <= Math.min(peakV * 0.125, vCore * 0.175)
+        && maxRemV <= Math.min(peakV * 0.145, vCore * 0.205)
+        && (remRise / remTime) <= vCore * 0.16
+        && remTime >= elapsedPull * 0.38;
+
+      leanBackArrest = horizLeanDominated || tailCreepCollapse;
+    }
+
+    if (!strictArrest && !leanBackArrest) continue;
 
     const riseSoFar = Math.max(1e-4, yTight[k] - baseY);
+    const nearFullExtension = fracRise >= 0.86;
     let resumedDrive = false;
     let holdStart = times[k];
     for (let m = k + 1; m <= iConEnd; m++) {
       const gain = yTight[m] - yTight[k];
+      const horizShift = Math.abs(xsTight[m] - xsTight[k]);
       const vM = forwardVel(m, kShort);
       if (gain <= riseSoFar * 0.045 && Math.abs(vStep[m - 1]) <= Math.max(stopVel * 2.0, peakV * 0.12)) {
         if (times[m] - holdStart >= 0.45) break;
       } else {
         holdStart = times[m];
       }
-      if (gain > riseSoFar * 0.055 || (vM > Math.max(peakV * 0.15, stopVel * 2.5) && gain > riseSoFar * 0.025)) {
+
+      if (nearFullExtension) {
+        // Once >= 86% of vertical rise is complete and speed arrested, an immediate <= 12.5% creep from
+        // backward torso lean / lumbar hyperextension / subtle shrug is NOT a resumed concentric drive
+        // unless vertical speed strongly re-accelerates without horizontal lean dominating.
+        const strongVerticalReaccel = vM > Math.max(peakV * 0.24, vCore * 0.34, stopVel * 3.0)
+          && gain > conRise * 0.05
+          && horizShift < Math.max(0.015, gain * 1.10);
+        if (gain > conRise * 0.125 || strongVerticalReaccel) {
+          resumedDrive = true;
+          break;
+        }
+      } else if (gain > riseSoFar * 0.055 || (vM > Math.max(peakV * 0.15, stopVel * 2.5) && gain > riseSoFar * 0.025)) {
         resumedDrive = true;
         break;
       }
@@ -719,13 +795,15 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
   }
 
   let lockTime = times[lockIdx];
+  const crossThr = Math.max(stopVel, Math.min(peakV * 0.12, vCore * 0.17));
+  const useThr = forwardVel(lockIdx, kShort) <= stopVel ? stopVel : crossThr;
   const jHi = Math.min(n - 2, lockIdx);
   const jLo = Math.max(iOnset, lockIdx - 2);
   for (let j = jHi; j > jLo; j--) {
     const v0 = vStep[j - 1];
     const v1 = vStep[j];
-    if (v0 > stopVel && v1 <= stopVel) {
-      const target = v1 < -stopVel ? 0 : Math.min(stopVel, v0 * 0.35);
+    if (v0 > useThr && v1 <= useThr) {
+      const target = v1 < -useThr ? 0 : Math.min(useThr, v0 * 0.35);
       const frac = Math.max(0, Math.min(1, (v0 - target) / Math.max(1e-9, v0 - v1)));
       lockTime = tMid[j - 1] + (tMid[j] - tMid[j - 1]) * frac;
       break;
@@ -1284,6 +1362,113 @@ function extractPlateUnitsScale(cal) {
   return null;
 }
 
+/**
+ * Extracts multi-frame concentric velocity cues across the ENTIRE upward lift trajectory rather than
+ * relying solely on endpoint division `(y_lockout - y_onset) / (t_lockout - t_onset)`:
+ *   1. Core 10% -> 85% ROM transit velocity (`mcvFromCore`, normalized by the exact 1.3431 bell-curve
+ *      factor so clean reps match traditional MCV 1:1 while post-85% lean-back / soft top tails are ignored).
+ *   2. Distance-weighted spatial mean velocity `(∫ v² dt / ∫ v dt) / 1.20` (`mcvFromSpace`, weighting
+ *      every frame by distance covered `dy = v dt` so lingering near-zero-velocity frames carry ~0 weight).
+ *   3. Smoothly fuses the interior cues whenever top-15% tail creep drags out anomalously (`tailTimeFrac > 0.30`
+ *      and `vTop15 < 0.34 * vCoreRaw`, e.g. exaggerated deadlift lean-back or soft top balance check).
+ */
+export function analyzeConcentricCurve(points, bottomTime, lockoutTime) {
+  const T = Math.max(0.05, lockoutTime - bottomTime);
+  const startY = interpolatePoint(points, bottomTime)?.smoothY ?? 0;
+  const endY = interpolatePoint(points, lockoutTime)?.smoothY ?? startY;
+  const dispNorm = Math.max(0, endY - startY);
+  if (!(dispNorm > 1e-4) || !points?.length) {
+    return {
+      dispNorm,
+      rawVelNorm: 0,
+      effectiveVelNorm: 0,
+      speedMultiplier: 1,
+      coreVelocityNorm: 0,
+      spaceVelocityNorm: 0,
+      tailCreepWeight: 0,
+      t10: bottomTime,
+      t85: lockoutTime,
+    };
+  }
+
+  const steps = Math.max(32, Math.round(T * 60));
+  const y10 = startY + dispNorm * 0.10;
+  const y85 = startY + dispNorm * 0.85;
+  let t10 = null;
+  let t85 = null;
+  let prevT = bottomTime;
+  let prevY = startY;
+  let sumV = 0;
+  let sumV2 = 0;
+
+  for (let i = 0; i <= steps; i++) {
+    const t = bottomTime + (i / steps) * T;
+    const pt = interpolatePoint(points, t);
+    const y = pt?.smoothY ?? prevY;
+    const v = Math.max(0, pt?.velocityNormY ?? 0);
+    sumV += v;
+    sumV2 += v * v;
+    if (i > 0) {
+      if (t10 == null && y >= y10) {
+        const f = (y10 - prevY) / Math.max(1e-6, y - prevY);
+        t10 = prevT + Math.max(0, Math.min(1, f)) * (t - prevT);
+      }
+      if (t85 == null && y >= y85) {
+        const f = (y85 - prevY) / Math.max(1e-6, y - prevY);
+        t85 = prevT + Math.max(0, Math.min(1, f)) * (t - prevT);
+      }
+    }
+    prevT = t;
+    prevY = y;
+  }
+
+  const resolvedT10 = t10 ?? (bottomTime + 0.18 * T);
+  const resolvedT85 = Math.max(resolvedT10 + 0.03, t85 ?? (bottomTime + 0.78 * T));
+  const rawVelNorm = dispNorm / T;
+
+  const coreDur = Math.max(0.03, resolvedT85 - resolvedT10);
+  const vCoreRaw = (0.75 * dispNorm) / coreDur;
+  const mcvFromCore = vCoreRaw / 1.3431;
+
+  const vSpaceRaw = sumV > 1e-6 ? sumV2 / sumV : rawVelNorm;
+  const mcvFromSpace = vSpaceRaw / 1.20;
+
+  const tailDur = Math.max(0, lockoutTime - resolvedT85);
+  const tailTimeFrac = tailDur / T;
+  const vTop15 = tailDur > 0.02 ? (0.15 * dispNorm) / tailDur : vCoreRaw;
+  const tailRatio = vCoreRaw > 1e-6 ? vTop15 / vCoreRaw : 1;
+
+  // On a normal bell-shaped rep, tailTimeFrac ≈ 0.246 and tailRatio ≈ 0.454 -> tailCreepWeight = 0.
+  // On an exaggerated lean-back or soft top settle, tailTimeFrac > 0.30 and tailRatio < 0.34 -> rescues true lift speed!
+  const wTime = Math.min(1, Math.max(0, (tailTimeFrac - 0.30) / 0.16));
+  const wSlow = Math.min(1, Math.max(0, (0.34 - tailRatio) / 0.18));
+  const tailCreepWeight = wTime * wSlow;
+
+  const interiorEst = 0.55 * mcvFromCore + 0.45 * mcvFromSpace;
+  const rescueGain = Math.max(0, Math.min(rawVelNorm * 0.65, interiorEst - rawVelNorm));
+  const effectiveVelNorm = rawVelNorm + tailCreepWeight * rescueGain;
+  const speedMultiplier = effectiveVelNorm / Math.max(1e-7, rawVelNorm);
+
+  return {
+    dispNorm,
+    rawVelNorm,
+    effectiveVelNorm,
+    speedMultiplier,
+    coreVelocityNorm: mcvFromCore,
+    spaceVelocityNorm: mcvFromSpace,
+    tailCreepWeight,
+    t10: resolvedT10,
+    t85: resolvedT85,
+  };
+}
+
+function romVelocityScaleFactor(romMeters, typicalROM) {
+  if (!(romMeters > 0.05) || !(typicalROM > 0.05)) return 1.0;
+  // Dead-stop RFD + constant-acceleration kinematics (v ∝ (D / D_ref)^0.65): shorter-ROM stances/grips
+  // (e.g. sumo deadlift ~0.40 m vs conventional ~0.55 m) naturally achieve ~16–22% lower raw m/s at identical RPE.
+  return Math.pow(Math.max(0.58, Math.min(1.32, romMeters / typicalROM)), 0.65);
+}
+
 export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, plateUnitsOverride = null } = {}) {
   const anc = getRepAnchors(clip);
   const ecc = anc.eccDuration;
@@ -1291,9 +1476,8 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
   const total = anc.totalDuration;
   const cal = clip.plateCalibration && !clip.plateCalibration.failed ? clip.plateCalibration : null;
 
-  const startY = interpolatePoint(clip.points, anc.bottom)?.smoothY ?? 0;
-  const endY = interpolatePoint(clip.points, anc.lockout)?.smoothY ?? startY;
-  const dispNorm = Math.max(0, endY - startY);
+  const curve = analyzeConcentricCurve(clip.points, anc.bottom, anc.lockout);
+  const dispNorm = curve.dispNorm;
 
   const plateUnitsPerNormY = plateUnitsOverride ?? extractPlateUnitsScale(cal);
   let mcv = null;
@@ -1327,8 +1511,10 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
     const posVP = velPlatesArr.map((v) => Math.max(0, v));
     const intMean = posV.length ? posV.reduce((s2, v) => s2 + v, 0) / posV.length : 0;
     const intMeanP = posVP.length ? posVP.reduce((s2, v) => s2 + v, 0) / posVP.length : 0;
-    mcv = disp > 0.04 ? disp / con : intMean;
-    meanVelocityPlates = dispPlates > 0.08 ? dispPlates / con : intMeanP;
+    const rawMcv = disp > 0.04 ? disp / con : intMean;
+    const rawVelPlates = dispPlates > 0.08 ? dispPlates / con : intMeanP;
+    mcv = rawMcv * curve.speedMultiplier;
+    meanVelocityPlates = rawVelPlates * curve.speedMultiplier;
     peak = posV.length ? Math.max(...posV) : mcv;
     const s0 = Math.floor(vels.length * 0.18);
     const s1 = Math.max(s0, Math.floor(vels.length * 0.82));
@@ -1336,12 +1522,16 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
   }
 
   const profile = chooseRPEProfile(clip.motionPattern, disp);
-  const speedForRPE = mcv != null ? mcv : profile.typicalROM / con;
+  const romScale = romVelocityScaleFactor(disp, profile.typicalROM);
+  const speedForRPE = mcv != null ? mcv / romScale : (profile.typicalROM / con) * curve.speedMultiplier;
   const estimatedRPE = clampRPE(10.0 - (speedForRPE - profile.mvt) / profile.perRPE);
 
   return {
     eccentricDuration: ecc,
     concentricDuration: con,
+    coreConcentricDuration: Math.max(0.03, curve.t85 - curve.t10),
+    tailCreepWeight: curve.tailCreepWeight,
+    speedMultiplier: curve.speedMultiplier,
     totalDuration: total,
     displacementNorm: dispNorm,
     displacementPlates: dispPlates,
@@ -1349,6 +1539,7 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
     plateUnitsPerNormY,
     metersPerNormY: effectiveScaleMeters,
     meanConcentricVelocity: mcv,
+    romNormalizedVelocity: speedForRPE,
     peakConcentricVelocity: peak,
     minStickingVelocity: minSticky,
     displacementMeters: disp,
@@ -1362,12 +1553,11 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
 /**
  * Compares both reps assuming the outer plates have the SAME physical diameter across Video A and
  * Video B:
- *  - Relative bar speed `v_B / v_A = ((Δy_B / d_B) / T_B) / ((Δy_A / d_A) / T_A)` is mathematically
- *    exact — plate diameter D, camera distance, zoom, and ROM differences all cancel or are accounted
- *    for without needing to know D.
- *  - Both clips are evaluated with ONE shared physical plate diameter D so displayed m/s, relative %
- *    speed difference, and ΔRPE are 100 % algebraically consistent.
- *  - Two reps from the same video share identical camera & plate scale automatically.
+ *  - Relative bar speed `v_B / v_A` is computed across the full concentric curve in plate-diameter
+ *    units (plate diameter D, camera distance, and zoom cancel identically).
+ *  - RPE and cross-stance effort (`effortSpeedRatio`) account for actual measured bar travel via
+ *    Newtonian ROM scaling (`v / √(D / D_ref)`), so a shorter-ROM variant (e.g. Sumo deadlift) that
+ *    reaches lockout faster is never falsely rated higher RPE than a longer-ROM Conventional pull.
  */
 export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffset = 0) {
   const sameCamera = Boolean(
@@ -1404,11 +1594,10 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     : chooseRPEProfile(clipA.motionPattern, mA.displacementMeters ?? mB.displacementMeters);
   const bothMetric = mA.isMetricCalibrated && mB.isMetricCalibrated;
 
-  // Exact relative bar speed ratio v_B / v_A under the same-plate assumption:
+  // Exact physical relative bar speed ratio v_B / v_A under the same-plate assumption:
   let relativeSpeedRatio;
   let relativeSpeedBasis;
   if (bothMetric && mA.meanVelocityPlates > 1e-4 && mB.meanVelocityPlates > 1e-4) {
-    // D cancels identically: (dispPlates_B / T_B) / (dispPlates_A / T_A)
     relativeSpeedRatio = mB.meanVelocityPlates / mA.meanVelocityPlates;
     relativeSpeedBasis = 'samePlate';
   } else if (
@@ -1418,30 +1607,42 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     && mA.displacementNorm > 0.02
     && mB.displacementNorm > 0.02
   ) {
-    const vNormA = mA.displacementNorm / mA.concentricDuration;
-    const vNormB = mB.displacementNorm / mB.concentricDuration;
+    const vNormA = (mA.displacementNorm / mA.concentricDuration) * (mA.speedMultiplier || 1);
+    const vNormB = (mB.displacementNorm / mB.concentricDuration) * (mB.speedMultiplier || 1);
     relativeSpeedRatio = vNormB / Math.max(1e-5, vNormA);
     relativeSpeedBasis = 'sameCamera';
   } else {
-    relativeSpeedRatio = mA.concentricDuration / Math.max(0.05, mB.concentricDuration);
+    const effRateA = (mA.speedMultiplier || 1) / Math.max(0.05, mA.concentricDuration);
+    const effRateB = (mB.speedMultiplier || 1) / Math.max(0.05, mB.concentricDuration);
+    relativeSpeedRatio = effRateB / Math.max(1e-5, effRateA);
     relativeSpeedBasis = 'duration';
   }
   const relativeSpeedChangePct = (relativeSpeedRatio - 1.0) * 100.0;
 
   let speedA;
   let speedB;
+  let romDiffPct = 0;
   if (bothMetric) {
-    speedA = mA.meanConcentricVelocity;
-    speedB = mB.meanConcentricVelocity;
+    const dA = mA.displacementMeters;
+    const dB = mB.displacementMeters;
+    romDiffPct = Math.max(dA, dB) > 0.05 ? (Math.abs(dB - dA) / Math.max(dA, dB)) * 100 : 0;
+    speedA = mA.meanConcentricVelocity / romVelocityScaleFactor(dA, sharedProfile.typicalROM);
+    speedB = mB.meanConcentricVelocity / romVelocityScaleFactor(dB, sharedProfile.typicalROM);
   } else if (relativeSpeedBasis === 'sameCamera') {
     const meanNorm = 0.5 * (mA.displacementNorm + mB.displacementNorm);
     const impliedScale = sharedProfile.typicalROM / Math.max(1e-4, meanNorm);
-    speedA = (mA.displacementNorm * impliedScale) / mA.concentricDuration;
-    speedB = (mB.displacementNorm * impliedScale) / mB.concentricDuration;
+    const dA = mA.displacementNorm * impliedScale;
+    const dB = mB.displacementNorm * impliedScale;
+    romDiffPct = Math.max(dA, dB) > 0.05 ? (Math.abs(dB - dA) / Math.max(dA, dB)) * 100 : 0;
+    speedA = ((dA / mA.concentricDuration) * (mA.speedMultiplier || 1)) / romVelocityScaleFactor(dA, sharedProfile.typicalROM);
+    speedB = ((dB / mB.concentricDuration) * (mB.speedMultiplier || 1)) / romVelocityScaleFactor(dB, sharedProfile.typicalROM);
   } else {
-    speedA = sharedProfile.typicalROM / mA.concentricDuration;
-    speedB = sharedProfile.typicalROM / mB.concentricDuration;
+    speedA = (sharedProfile.typicalROM / mA.concentricDuration) * (mA.speedMultiplier || 1);
+    speedB = (sharedProfile.typicalROM / mB.concentricDuration) * (mB.speedMultiplier || 1);
   }
+
+  const effortSpeedRatio = speedB / Math.max(1e-5, speedA);
+  const effortSpeedChangePct = (effortSpeedRatio - 1.0) * 100.0;
 
   const rawRPEA = 10.0 - (speedA - sharedProfile.mvt) / sharedProfile.perRPE;
   const rawRPEB = 10.0 - (speedB - sharedProfile.mvt) / sharedProfile.perRPE;
@@ -1464,6 +1665,9 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     sharedPlateDiameterMeters,
     relativeSpeedRatio,
     relativeSpeedChangePct,
+    effortSpeedRatio,
+    effortSpeedChangePct,
+    romDiffPct,
     relativeSpeedBasis,
     concentricDurationDelta,
     durationSpeedChangePct,
@@ -2293,20 +2497,26 @@ function shiTomasiCornerScore(gray, w, h, cx, cy, r) {
  * Searches 2D-corner high-motion rigid patches seeded at peak-motion frames and tracks them
  * with tight anti-teleport ZNCC, verifying physical lockstep against global barbell optical flow.
  */
-function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
+export function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
   const n = frames.length;
   if (n < 10) return null;
 
   const flowY = flowPoints.map((p) => p.smoothY);
   const flowV = flowPoints.map((p) => Math.abs(p.velocityNormY));
 
-  // Identify the active high-motion core window so setup bend-downs / walk-ins don't disqualify
-  // a genuine plate patch that rightly sat motionless on the floor before lift-off!
+  // Identify the active high-motion core window (and tight primary-drive burst window) so pre-pull
+  // setup bend-downs AND post-lockout torso lean-backs never disqualify a genuine rigid plate patch!
   const maxFlowV = Math.max(1e-4, ...flowV);
   const activeIndices = [];
-  for (let i = 0; i < n; i++) if (flowV[i] >= maxFlowV * 0.20) activeIndices.push(i);
+  const burstIndices = [];
+  for (let i = 0; i < n; i++) {
+    if (flowV[i] >= maxFlowV * 0.20) activeIndices.push(i);
+    if (flowV[i] >= maxFlowV * 0.34) burstIndices.push(i);
+  }
   const core0 = activeIndices.length >= 4 ? Math.max(0, activeIndices[0] - 2) : 0;
   const core1 = activeIndices.length >= 4 ? Math.min(n - 1, activeIndices[activeIndices.length - 1] + 2) : n - 1;
+  const burst0 = burstIndices.length >= 4 ? Math.max(0, burstIndices[0] - 1) : core0;
+  const burst1 = burstIndices.length >= 4 ? Math.min(n - 1, burstIndices[burstIndices.length - 1] + 1) : core1;
 
   // Pick up to 3 active peak-motion seed frames across early, mid, and late clip thirds.
   const pickPeakIn = (a, b) => {
@@ -2321,7 +2531,8 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
 
   const r = 7; // 15x15 rigid patch (better plate/collar uniqueness!)
   const margin = r + 5;
-  const searchR = Math.max(5, Math.round(h * 0.04)); // tight anti-teleport radius (~6 px on 160 px frame)
+  const searchR = Math.max(7, Math.round(h * 0.062));
+  const maxStepGate = Math.max(0.088, 1.45 / Math.max(10, sampleFPS));
   const candidates = [];
 
   for (const sIdx of seedFrameIndices) {
@@ -2356,6 +2567,17 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
   let best = null;
   const trackedList = [];
 
+  const matchWithMomentum = (gray, tpl, cx, cy, vx, vy) => {
+    let m = findBestZNCC(gray, w, h, tpl, r, cx, cy, searchR, 0.016);
+    if (m.score < 0.82 && (Math.abs(vy) >= 2.5 || Math.abs(vx) >= 2.5)) {
+      const predX = Math.max(r + 1, Math.min(w - 2 - r, cx + vx * 0.8));
+      const predY = Math.max(r + 1, Math.min(h - 2 - r, cy + vy * 0.85));
+      const mPred = findBestZNCC(gray, w, h, tpl, r, predX, predY, searchR, 0.014);
+      if (mPred.score > m.score + 0.02) m = mPred;
+    }
+    return m;
+  };
+
   for (const seed of candidates) {
     const sIdx = seed.sIdx;
     const tpl = extractTemplate(frames[sIdx], w, h, seed.x, seed.y, r);
@@ -2369,28 +2591,38 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
     confs[sIdx] = 1.0;
 
     let maxStepY = 0;
-    let cx = seed.x, cy = seed.y;
+    let cx = seed.x, cy = seed.y, vx = 0, vy = 0;
     for (let i = sIdx + 1; i < n; i++) {
-      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.018);
+      const match = matchWithMomentum(frames[i], tpl, cx, cy, vx, vy);
       const stepY = Math.abs(match.y - cy) / Math.max(1, h - 1);
       if (match.score > 0.58) {
         if (stepY > maxStepY) maxStepY = stepY;
+        vx = match.x - cx;
+        vy = match.y - cy;
         cx = match.x;
         cy = match.y;
+      } else {
+        vx *= 0.4;
+        vy *= 0.4;
       }
       xsRaw[i] = cx / (w - 1);
       ysRaw[i] = 1 - cy / (h - 1);
       confs[i] = Math.max(0, match.score);
     }
 
-    cx = seed.x; cy = seed.y;
+    cx = seed.x; cy = seed.y; vx = 0; vy = 0;
     for (let i = sIdx - 1; i >= 0; i--) {
-      const match = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.018);
+      const match = matchWithMomentum(frames[i], tpl, cx, cy, vx, vy);
       const stepY = Math.abs(match.y - cy) / Math.max(1, h - 1);
       if (match.score > 0.58) {
         if (stepY > maxStepY) maxStepY = stepY;
+        vx = match.x - cx;
+        vy = match.y - cy;
         cx = match.x;
         cy = match.y;
+      } else {
+        vx *= 0.4;
+        vy *= 0.4;
       }
       xsRaw[i] = cx / (w - 1);
       ysRaw[i] = 1 - cy / (h - 1);
@@ -2419,10 +2651,11 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
     const coreFit = core1 - core0 >= 8
       ? pearsonAndResidual(ys.slice(core0, core1 + 1), flowY.slice(core0, core1 + 1))
       : fullFit;
-    // Use the better of full-clip or active-core correlation so pre-pull setup body motion in
-    // flowY never rejects a real barbell plate that stayed dead still on the floor!
-    const flowCorr = Math.max(fullFit.r, coreFit.r);
-    const maxResidualRatio = Math.min(fullFit.maxResidualRatio, coreFit.maxResidualRatio);
+    const burstFit = meanZNCC >= 0.80 && burst1 - burst0 >= 6
+      ? pearsonAndResidual(ys.slice(burst0, burst1 + 1), flowY.slice(burst0, burst1 + 1))
+      : coreFit;
+    const flowCorr = Math.max(fullFit.r, coreFit.r, burstFit.r);
+    const maxResidualRatio = Math.min(fullFit.maxResidualRatio, coreFit.maxResidualRatio, burstFit.maxResidualRatio);
 
     let jitterSq = 0;
     for (let i = 0; i < enriched.length; i++) {
@@ -2430,14 +2663,15 @@ function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints) {
       jitterSq += d * d;
     }
     const jitterRMS = Math.sqrt(jitterSq / enriched.length);
+    const minVertRatio = meanZNCC >= 0.79 && flowCorr >= 0.90 ? 0.85 : 1.25;
 
     const isReliableBarLock =
       meanZNCC >= 0.76 &&
       vertROM >= 0.050 &&
-      vertROM <= 0.60 &&
-      vertRatio >= 1.30 &&
-      maxStepY <= 0.045 &&
-      jitterRMS <= 0.016 &&
+      vertROM <= 0.65 &&
+      vertRatio >= minVertRatio &&
+      maxStepY <= maxStepGate &&
+      jitterRMS <= 0.018 &&
       flowCorr >= 0.88 &&
       maxResidualRatio <= 0.28;
 
@@ -2512,25 +2746,36 @@ function trackSeededPlatePatch(frames, times, w, h, sampleFPS, plateTarget) {
   const tpl = extractTemplate(frames[sIdx], w, h, seedX, seedY, r);
   if (tpl.norm < 40) return null;
 
-  const searchR = Math.max(6, Math.round(h * 0.048));
+  const searchR = Math.max(7, Math.round(h * 0.065));
+  const maxStepGate = Math.max(0.095, 1.50 / Math.max(10, sampleFPS));
   const xsRaw = new Array(n), ysRaw = new Array(n), confs = new Array(n);
   xsRaw[sIdx] = seedX / (w - 1); ysRaw[sIdx] = 1 - seedY / (h - 1); confs[sIdx] = 1;
-  let cx = seedX, cy = seedY, maxStepY = 0;
+  let cx = seedX, cy = seedY, vx = 0, vy = 0, maxStepY = 0;
   for (let i = sIdx + 1; i < n; i++) {
-    const m = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.016);
-    if (m.score > 0.55) { maxStepY = Math.max(maxStepY, Math.abs(m.y - cy) / Math.max(1, h - 1)); cx = m.x; cy = m.y; }
+    let m = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.015);
+    if (m.score < 0.80 && Math.abs(vy) >= 2.5) {
+      const mP = findBestZNCC(frames[i], w, h, tpl, r, Math.max(r + 1, Math.min(w - 2 - r, cx + vx * 0.8)), Math.max(r + 1, Math.min(h - 2 - r, cy + vy * 0.85)), searchR, 0.014);
+      if (mP.score > m.score + 0.02) m = mP;
+    }
+    if (m.score > 0.55) { maxStepY = Math.max(maxStepY, Math.abs(m.y - cy) / Math.max(1, h - 1)); vx = m.x - cx; vy = m.y - cy; cx = m.x; cy = m.y; }
+    else { vx *= 0.4; vy *= 0.4; }
     xsRaw[i] = cx / (w - 1); ysRaw[i] = 1 - cy / (h - 1); confs[i] = Math.max(0, m.score);
   }
-  cx = seedX; cy = seedY;
+  cx = seedX; cy = seedY; vx = 0; vy = 0;
   for (let i = sIdx - 1; i >= 0; i--) {
-    const m = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.016);
-    if (m.score > 0.55) { maxStepY = Math.max(maxStepY, Math.abs(m.y - cy) / Math.max(1, h - 1)); cx = m.x; cy = m.y; }
+    let m = findBestZNCC(frames[i], w, h, tpl, r, cx, cy, searchR, 0.015);
+    if (m.score < 0.80 && Math.abs(vy) >= 2.5) {
+      const mP = findBestZNCC(frames[i], w, h, tpl, r, Math.max(r + 1, Math.min(w - 2 - r, cx + vx * 0.8)), Math.max(r + 1, Math.min(h - 2 - r, cy + vy * 0.85)), searchR, 0.014);
+      if (mP.score > m.score + 0.02) m = mP;
+    }
+    if (m.score > 0.55) { maxStepY = Math.max(maxStepY, Math.abs(m.y - cy) / Math.max(1, h - 1)); vx = m.x - cx; vy = m.y - cy; cx = m.x; cy = m.y; }
+    else { vx *= 0.4; vy *= 0.4; }
     xsRaw[i] = cx / (w - 1); ysRaw[i] = 1 - cy / (h - 1); confs[i] = Math.max(0, m.score);
   }
   const meanZNCC = confs.reduce((a, b) => a + b, 0) / n;
   const xsClean = median3Filter(xsRaw), ysClean = median3Filter(ysRaw);
   const vertROM = Math.max(...ysClean) - Math.min(...ysClean);
-  if (meanZNCC < 0.72 || vertROM < 0.035 || maxStepY > 0.055) return null;
+  if (meanZNCC < 0.72 || vertROM < 0.035 || maxStepY > maxStepGate) return null;
   const points = enrichTrackPoints(
     times.map((t, i) => ({ time: t, x: xsClean[i], y: ysClean[i], smoothY: ysClean[i], velocityNormY: 0, confidence: confs[i] })),
     sampleFPS
@@ -2539,23 +2784,118 @@ function trackSeededPlatePatch(frames, times, w, h, sampleFPS, plateTarget) {
 }
 
 /**
- * Extracts vertical bar/plate elevation via horizontal-edge moving-pixel vertical shift
+ * Gradient-weighted joint 2D (dx, dy) shift of moving horizontal-dominant edges (barbell shaft &
+ * plate rims). Searching (dx, dy) jointly eliminates the 1D tilted-barbell aperture illusion where
+ * leaning horizontally backward at lockout on an obliquely filmed bar appears as fake upward motion!
+ */
+function frameBarVerticalShift2D(prev, cur, w, h, maxShiftY, maxShiftX) {
+  const ptsX = [];
+  const ptsY = [];
+  const ptsW = [];
+  const marginY = maxShiftY + 2;
+  const marginX = maxShiftX + 2;
+  for (let y = marginY; y < h - marginY; y += 2) {
+    const row = y * w;
+    for (let x = marginX; x < w - marginX; x += 2) {
+      const k = row + x;
+      if (Math.abs(cur[k] - prev[k]) <= 11) continue;
+      const gy = Math.abs(prev[k + w] - prev[k - w]) + Math.abs(cur[k + w] - cur[k - w]);
+      if (gy < 22) continue;
+      ptsX.push(x);
+      ptsY.push(y);
+      ptsW.push(Math.min(4, gy / 24));
+    }
+  }
+  const rawActive = ptsX.length;
+  if (rawActive < 18) return null;
+
+  let selX = ptsX;
+  let selY = ptsY;
+  let selW = ptsW;
+  if (rawActive > 420) {
+    const step = Math.ceil(rawActive / 420);
+    selX = []; selY = []; selW = [];
+    for (let i = 0; i < rawActive; i += step) {
+      selX.push(ptsX[i]);
+      selY.push(ptsY[i]);
+      selW.push(ptsW[i]);
+    }
+  }
+  const m = selX.length;
+
+  const cost = (dx, dy) => {
+    let err = 0;
+    const off = dy * w + dx;
+    for (let i = 0; i < m; i++) {
+      const k = selY[i] * w + selX[i];
+      err += selW[i] * Math.abs(cur[k + off] - prev[k]);
+    }
+    return err * (1 + 6e-4 * (dx * dx + dy * dy));
+  };
+
+  const e0 = cost(0, 0);
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestE = e0;
+
+  for (let dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
+    for (let dx = -maxShiftX; dx <= maxShiftX; dx += 2) {
+      const e = cost(dx, dy);
+      if (e < bestE) { bestE = e; bestDx = dx; bestDy = dy; }
+    }
+  }
+  const cx = bestDx;
+  const cy = bestDy;
+  for (let dy = Math.max(-maxShiftY, cy - 1); dy <= Math.min(maxShiftY, cy + 1); dy++) {
+    for (let dx = Math.max(-maxShiftX, cx - 1); dx <= Math.min(maxShiftX, cx + 1); dx++) {
+      const e = cost(dx, dy);
+      if (e < bestE) { bestE = e; bestDx = dx; bestDy = dy; }
+    }
+  }
+
+  const drop = e0 - bestE;
+  if (drop <= e0 * 0.08) return { shift: 0, dx: 0, active: rawActive };
+
+  // Aperture-illusion suppression: if pure horizontal translation (bestDx, 0) already explains almost
+  // the entire error reduction, vertical displacement is 0 (horizontal lean-back on a tilted bar!).
+  const eNoY = bestDy === 0 ? bestE : cost(bestDx, 0);
+  const eNoX = bestDx === 0 ? bestE : cost(0, bestDy);
+  const finalDx = (eNoX - bestE) < drop * 0.07 ? 0 : bestDx;
+  if ((eNoY - bestE) < drop * 0.07) {
+    return { shift: 0, dx: finalDx, active: rawActive };
+  }
+
+  let refinedDy = bestDy;
+  if (bestDy > -maxShiftY && bestDy < maxShiftY) {
+    const eL = cost(bestDx, bestDy - 1);
+    const eC = bestE;
+    const eR = cost(bestDx, bestDy + 1);
+    const denom = 2 * (eL - 2 * eC + eR);
+    if (denom > 1e-6) refinedDy = bestDy + Math.max(-0.5, Math.min(0.5, (eL - eR) / denom));
+  }
+  return { shift: refinedDy, dx: finalDx, active: rawActive };
+}
+
+/**
+ * Extracts vertical bar/plate elevation via gradient-weighted 2D moving horizontal-edge shift
  * correlation between consecutive frames.
  * - Static torso / bench / walls have zero temporal diff -> ignored.
  * - Vertical rack posts have zero vertical gradient (|dy| ≈ 0) -> ignored!
- * - Horizontal barbell shaft + top/bottom plate rims have strong |dy| AND motion -> locked!
+ * - Horizontal lean-back on an angled bar shaft resolves cleanly into `dx` without fake `dy`!
  */
 export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
   const n = frames.length;
-  const maxShift = Math.max(5, Math.round(h * 0.05));
+  const maxShiftY = Math.max(6, Math.round(h * 0.08));
+  const maxShiftX = Math.max(4, Math.round(w * 0.055));
   const yIntegrated = new Float64Array(n);
+  const xIntegrated = new Float64Array(n);
   yIntegrated[0] = 0;
+  xIntegrated[0] = 0;
 
   const shifts = new Array(n).fill(null);
   const actives = [];
   for (let f = 1; f < n; f++) {
-    // Horizontal-edge moving pixels only (barbell shaft & plate rims; not rack posts or torso).
-    const res = frameVerticalShift(frames[f - 1], frames[f], w, h, maxShift);
+    const res = frameBarVerticalShift2D(frames[f - 1], frames[f], w, h, maxShiftY, maxShiftX);
     shifts[f] = res;
     if (res) actives.push(res.active);
   }
@@ -2567,13 +2907,14 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
     const res = shifts[f];
     if (!res) {
       yIntegrated[f] = yIntegrated[f - 1];
+      xIntegrated[f] = xIntegrated[f - 1];
       continue;
     }
-    // Suppress tiny isolated motion (head nod, strap swing, background person) once the bar &
-    // plates have stopped moving at lockout.
     const wAct = Math.min(1, Math.max(0, (res.active - refActive * 0.35) / Math.max(1, refActive * 0.65)));
     const dyNorm = (-res.shift / Math.max(1, h)) * wAct;
+    const dxNorm = ((res.dx || 0) / Math.max(1, w)) * wAct;
     yIntegrated[f] = yIntegrated[f - 1] + dyNorm;
+    xIntegrated[f] = xIntegrated[f - 1] + dxNorm;
   }
 
   // Motion-weighted drift removal when the clip returns near its starting level: distributes any
@@ -2605,9 +2946,10 @@ export function extractVerticalOpticalFlowTrack(frames, times, w, h) {
 
   return times.map((t, i) => {
     const yVal = 0.22 + (detrended[i] - minY) * scale;
+    const xVal = Math.max(0.05, Math.min(0.95, 0.5 + xIntegrated[i] * scale));
     return {
       time: t,
-      x: 0.5,
+      x: xVal,
       y: yVal,
       smoothY: yVal,
       velocityNormY: 0,

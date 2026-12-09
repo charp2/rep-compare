@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-08T19:06:41.304Z",
+  "generatedAt": "2026-12-09T02:58:52.683Z",
   "regressionGateActive": false,
   "minCasesForRegressionGate": 2,
   "dedupUniqueVideoAudit": "PASS",
@@ -8,8 +8,8 @@
     "totalCases": 1,
     "uniqueVideos": 2,
     "passedCases": 1,
-    "invariantsPassed": 4,
-    "invariantsTotal": 4,
+    "invariantsPassed": 5,
+    "invariantsTotal": 5,
     "patternAccuracyPct": 100,
     "fasterRepAccuracyPct": 100,
     "repStartMAE_ms": 0,

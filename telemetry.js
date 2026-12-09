@@ -16,7 +16,7 @@
  *     directly into `node scripts/evals.mjs promote`.
  */
 
-export const APP_VERSION = 'v15';
+export const APP_VERSION = 'v16';
 export const TELEMETRY_SCHEMA_VERSION = 1;
 export const DEFAULT_TELEMETRY_REPO = 'charp2/rep-compare-telemetry';
 export const DEFAULT_TELEMETRY_ENDPOINT = '';
@@ -150,6 +150,9 @@ function cleanMetrics(m) {
   return {
     eccentricDuration: r4(m.eccentricDuration),
     concentricDuration: r4(m.concentricDuration),
+    coreConcentricDuration: r4(m.coreConcentricDuration),
+    tailCreepWeight: r4(m.tailCreepWeight),
+    speedMultiplier: r5(m.speedMultiplier),
     totalDuration: r4(m.totalDuration),
     displacementNorm: r5(m.displacementNorm),
     displacementPlates: r5(m.displacementPlates),
@@ -157,6 +160,7 @@ function cleanMetrics(m) {
     plateUnitsPerNormY: r5(m.plateUnitsPerNormY),
     metersPerNormY: r5(m.metersPerNormY),
     meanConcentricVelocity: r5(m.meanConcentricVelocity),
+    romNormalizedVelocity: r5(m.romNormalizedVelocity),
     peakConcentricVelocity: r5(m.peakConcentricVelocity),
     minStickingVelocity: r5(m.minStickingVelocity),
     displacementMeters: r5(m.displacementMeters),
@@ -312,6 +316,9 @@ export function buildComparisonTrace({
       relativeSpeedBasis: cmp.relativeSpeedBasis || null,
       relativeSpeedRatio: r5(cmp.relativeSpeedRatio),
       relativeSpeedChangePct: r3(cmp.relativeSpeedChangePct),
+      effortSpeedRatio: r5(cmp.effortSpeedRatio),
+      effortSpeedChangePct: r3(cmp.effortSpeedChangePct),
+      romDiffPct: r3(cmp.romDiffPct),
       concentricDurationDelta: r4(cmp.concentricDurationDelta),
       durationSpeedChangePct: r3(cmp.durationSpeedChangePct),
       meanVelocityDelta: r5(cmp.meanVelocityDelta),

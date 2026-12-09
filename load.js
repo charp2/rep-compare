@@ -11,7 +11,7 @@
  * The raw video file never leaves the device.
  */
 
-import { orientedSize, drawVideoOriented } from './engine.js?v=15';
+import { orientedSize, drawVideoOriented } from './engine.js?v=16';
 
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';
@@ -66,10 +66,10 @@ TASK 1 — IDENTIFY THE LIFT & EXACT REP TIMESTAMPS (interpolate between adjacen
   * "concentricFirst" = lift starts from rest at the bottom and drives UP first (deadlift, conventional or sumo, barbell row, clean/snatch, pin press/squat from bottom pins).
   * "eccentricFirst" = lift starts supported at the top, lowers DOWN first, then drives UP to lockout (squat, bench press, overhead press).
 - Report ONLY genuine lift repetitions in \`reps\` (chronological). STRICTLY EXCLUDE setup and post-rep motion:
-  * For DEADLIFT / concentricFirst:
+  * For DEADLIFT / concentricFirst (both conventional and wide-stance sumo):
     - Walking up to the bar, hinging/bending down to grip, rolling the bar toward the shins, pumping the hips up and down, and pulling slack/bending the bar while the outer plates STILL TOUCH THE FLOOR are ALL SETUP — NOT part of the rep!
     - \`concentricOnset\` (and \`repStart\`, which MUST equal \`concentricOnset\`) is the EXACT timestamp when ALL plates break contact with the floor and begin continuous upward travel. Compare the gap/shadow under the plates and plate height against the horizontal guide lines across adjacent tiles, and interpolate between the last tile on the floor and the first tile off the floor.
-    - \`lockout\` is the EXACT timestamp when upward bar motion stops at full hip/knee extension — BEFORE any standing hold, breath, shoulder shrug, or lowering/dropping of the bar. Do NOT include the deadlift descent.
+    - \`lockout\` is the EXACT timestamp when the knees and hips first reach full upright standing extension and main upward bar travel finishes — STRICTLY BEFORE any exaggerated backward torso/shoulder lean, lumbar hyperextension, shoulder shrug, standing hold, breath, or lowering/dropping of the bar. Do NOT include backward lean-back after upright extension or the deadlift descent.
   * For SQUAT / BENCH / PRESS / eccentricFirst:
     - Unracking from J-hooks, walking backward out of the squat rack, bringing the bench bar out over the chest, and standing/holding to brace are ALL SETUP — NOT part of the rep!
     - \`repStart\` is the EXACT timestamp when — AFTER finishing unrack, walkout, and top bracing — the bar begins continuous downward eccentric descent.
