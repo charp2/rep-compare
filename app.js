@@ -5,6 +5,7 @@ import {
   primaryRepIndex,
   interpolatePoint,
   analyzeVideoAuto,
+  applyPoseToAnalysis,
   autoCalibratePlate,
   seekVideoOnce,
   estimateOneRepMax,
@@ -12,7 +13,10 @@ import {
   drawVideoOriented,
   applyCloudVisionToAnalysis,
   buildVisionPlateCalibration,
-} from './engine.js?v=16';
+} from './engine.js?v=17';
+import {
+  analyzePoseOnUprightFrames,
+} from './pose.js?v=17';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -20,17 +24,18 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=16';
+} from './player.js?v=17';
 import {
   getApiKey,
   setApiKey,
+  captureNativePlateStills,
   buildVisionPayload,
   analyzeClipWithGemini,
   readLoadWithGemini,
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=16';
+} from './load.js?v=17';
 import {
   FLAG_REASONS,
   computeFileSha256,
@@ -45,7 +50,7 @@ import {
   syncAllPendingRuns,
   buildEvalBundleBlob,
   onTelemetryChange,
-} from './telemetry.js?v=16';
+} from './telemetry.js?v=17';
 
 // MARK: - State
 
@@ -304,10 +309,32 @@ async function ingestNow(slot, opts, token) {
       const rawW = video.videoWidth || 1080;
       const rawH = video.videoHeight || 1920;
       const clipDur = Math.max(0.2, video.duration || 1);
-      let analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.48), { rotation, captureVision: true });
+      let analysis = await analyzeVideoAuto(video, (f) => status('Finding the rep…', 0.03 + f * 0.44), { rotation, captureVision: true });
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
 
-      const visionPayload = buildVisionPayload(analysis.visionRaw, analysis.rotation);
+      // On-device 3D Pose & Biomechanical Calibration (MediaPipe BlazePose GHUM 3D world meters + joint angles)
+      const poseSnaps = analysis._poseFrames;
+      analysis._poseFrames = null;
+      const [owPre, ohPre] = orientedSize(rawW, rawH, analysis.rotation);
+      if (poseSnaps?.length) {
+        status('3D pose & bar center…', 0.49);
+        const pose = await analyzePoseOnUprightFrames(
+          poseSnaps.map((s) => s.canvas),
+          poseSnaps.map((s) => s.time),
+          analysis.points.map((p) => p.time),
+          owPre,
+          ohPre,
+          analysis.sampleFPS || 20
+        );
+        if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+        if (pose) analysis = applyPoseToAnalysis(analysis, pose);
+      }
+
+      // Capture full native-sensor-resolution stationary stills (lockout + pre-liftoff rest) for 1:1 sleeve zoom crops
+      const nativeStills = await captureNativePlateStills(video, analysis.rotation, analysis);
+      if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
+
+      const visionPayload = buildVisionPayload(analysis.visionRaw, analysis.rotation, { nativeStills, analysis });
       analysis.visionRaw = null; // release temporary tile canvases immediately
 
       // Cloud Multimodal Vision (when key is set & not a preset-load reorient): verifies lift type,
@@ -316,16 +343,18 @@ async function ingestNow(slot, opts, token) {
       let inFlightVisionPromise = null;
       const apiKey = !presetLoad ? getApiKey() : '';
       if (apiKey && visionPayload) {
-        status('AI verifying rep & plates…', 0.54);
+        status('AI verifying rep & plates…', 0.55);
         const vp = analyzeClipWithGemini(visionPayload, clipDur, apiKey);
         const raced = await Promise.race([
           vp.then((v) => ({ status: 'ok', v })).catch((err) => ({ status: 'err', err })),
-          new Promise((res) => setTimeout(() => res({ status: 'timeout' }), 4800)),
+          new Promise((res) => setTimeout(() => res({ status: 'timeout' }), 5600)),
         ]);
         if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
         if (raced.status === 'ok') {
           preResolvedVision = raced;
+          const savedPose = analysis.pose || null;
           analysis = applyCloudVisionToAnalysis(analysis, raced.v);
+          if (savedPose && !raced.v?.rotationToUpright) analysis = applyPoseToAnalysis(analysis, savedPose);
         } else if (raced.status === 'err') {
           preResolvedVision = raced;
         } else {
@@ -350,6 +379,7 @@ async function ingestNow(slot, opts, token) {
         sampleFPS: analysis.sampleFPS || null,
         trackingSource: analysis.trackingSource || null,
         rigidDiagnostics: analysis.rigidDiagnostics || null,
+        pose: analysis.pose || null,
         rawVideoWidth: rawW,
         rawVideoHeight: rawH,
         objectUrl,
@@ -404,12 +434,14 @@ async function ingestNow(slot, opts, token) {
         pattern: clip.motionPattern,
         liftType: clip.liftType,
         visionApplied: clip.visionApplied,
+        trackingSource: clip.trackingSource,
+        poseScale: clip.pose?.poseScale || null,
         rotation: clip.rotation,
         orientation: clip.orientation,
         roi: clip.detectedReps[idx].roi,
         markers: clip.markers,
         barTrack: clip.hasReliableBarTrack,
-        plate: clip.plateCalibration ? { romMeters: clip.plateCalibration.romMeters, metersPerNormY: clip.plateCalibration.metersPerNormY } : `none (${cal?.reason})`,
+        plate: clip.plateCalibration ? { source: clip.plateCalibration.source, romMeters: clip.plateCalibration.romMeters, metersPerNormY: clip.plateCalibration.metersPerNormY } : `none (${cal?.reason})`,
       }));
     }
 
@@ -554,10 +586,11 @@ async function applyLateVisionToClip(clip, v, req) {
   // Upgrade rep start / lockout markers live if Cloud Vision returned confident rep boundaries!
   if (Array.isArray(v.reps) && v.reps.length > 0 && (v.repConfidence ?? 0) >= 0.55 && getClip(clip.slot) === clip) {
     const prevM = clip.markers;
-    const fused = applyCloudVisionToAnalysis({
+    let fused = applyCloudVisionToAnalysis({
       rotation: clip.rotation,
       orientation: clip.orientation,
       perceptualHash: clip.perceptualHash,
+      sampleFPS: clip.sampleFPS,
       motionPattern: clip.motionPattern,
       flowPoints: clip.flowPoints || clip.points,
       points: clip.points,
@@ -566,8 +599,10 @@ async function applyLateVisionToClip(clip, v, req) {
       markers: clip.markers,
       trackingSource: clip.trackingSource || (clip.hasReliableBarTrack ? 'autoBar' : 'autoFlow'),
       hasReliableBarTrack: clip.hasReliableBarTrack,
+      rigidDiagnostics: clip.rigidDiagnostics,
       _internal: null,
     }, { ...v, rotationToUpright: 0 });
+    if (clip.pose) fused = applyPoseToAnalysis(fused, clip.pose);
 
     const newIdx = Math.min(clip.selectedRepIndex, fused.detectedReps.length - 1);
     const newM = fused.detectedReps[newIdx].markers;
@@ -1161,8 +1196,10 @@ function refreshInsights() {
     const liftLabel = (state.clipA.liftType || state.clipB.liftType || '').replace(/_/g, ' ');
     notes.push(`Rep boundaries verified by Cloud Vision AI + sub-frame bar kinematics${liftLabel ? ` (${liftLabel})` : ''}.`);
   }
-  if (cmp.relativeSpeedBasis === 'samePlate') {
-    notes.push(`Relative bar speed is calculated mathematically assuming matching outer plates across A & B (A ${mA.meanVelocityPlates.toFixed(2)} vs B ${mB.meanVelocityPlates.toFixed(2)} plate-Ø/s; bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
+  if (cmp.relativeSpeedBasis === 'pose3D') {
+    notes.push(`Bar speed is calibrated in 3D from body pose, projective barbell-center geometry & matching outer plates across A & B (A ${mA.meanConcentricVelocity.toFixed(2)} vs B ${mB.meanConcentricVelocity.toFixed(2)} m/s; bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
+  } else if (cmp.relativeSpeedBasis === 'samePlate') {
+    notes.push(`Relative bar speed is calculated mathematically from projective barbell-center tracking & matching outer plates across A & B (A ${mA.meanVelocityPlates.toFixed(2)} vs B ${mB.meanVelocityPlates.toFixed(2)} plate-Ø/s; bar travel A ${Math.round(mA.displacementMeters * 100)} cm · B ${Math.round(mB.displacementMeters * 100)} cm).`);
   } else if (cmp.relativeSpeedBasis === 'sameCamera') {
     notes.push('Both reps share the same camera & plates, so relative bar speed is exact from tracked bar travel ÷ ascent time.');
   } else {

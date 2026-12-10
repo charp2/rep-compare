@@ -27,7 +27,10 @@ import {
   detectReps,
   primaryRepIndex,
   refineFloorStartReps,
+  applyPoseToAnalysis,
   applyCloudVisionToAnalysis,
+  buildMovingEdgeMap,
+  findPlateEllipse,
   compareMetrics,
   interpolatePoint,
   rotateGray,
@@ -36,6 +39,9 @@ import {
   videoHashDistance,
   isSameVideoFingerprint,
 } from '../engine.js';
+import {
+  computePoseBiomechanicsFromLandmarks,
+} from '../pose.js';
 import {
   DEFAULT_TELEMETRY_REPO,
   unpackPoints,
@@ -1012,6 +1018,102 @@ function runCoreInvariants() {
         && cmp.rawRPEA < cmp.rawRPEB
         && cmp.effortSpeedChangePct < -4,
       `sumoLock=${sumoM.lockout.toFixed(2)}s (exp ~1.58s, not 2.08s) rawRPE=${cmp.rawRPEA.toFixed(2)} vs ${cmp.rawRPEB.toFixed(2)} effortDelta=${cmp.effortSpeedChangePct.toFixed(1)}%`
+    );
+  }
+
+  // 6. SOTA 3D Pose + Projective Bar-Center + Outer-Rim RGB Calibration (210 kg oblique conventional vs 190 kg sumo w/ green 10 kg inner ring)
+  {
+    // Part A: RGB moving-edge outer-rim dominance — iso-luminant dark-red 450mm plate (R=138,G=38,B=38, gray≈68)
+    // against dark gym wall (gray=68) with a bright green 305mm 10kg change plate (R=55,G=175,B=70) in front!
+    const w = 180, h = 260;
+    const mkFrame = (cy) => {
+      const r = new Float32Array(w * h).fill(68);
+      const g = new Float32Array(w * h).fill(68);
+      const b = new Float32Array(w * h).fill(68);
+      const gray = new Float32Array(w * h).fill(68);
+      for (let y = 2; y < h - 2; y++) {
+        for (let x = 2; x < w - 2; x++) {
+          const dOuter = Math.hypot((x - 118) / 11, (y - cy) / 36); // oblique a/b = 0.305, true b = 36 px (450 mm)!
+          const dInner = Math.hypot((x - 118) / 7.5, (y - cy) / 24.4); // 305 mm green 10 kg plate (b = 24.4 px)!
+          if (dInner <= 1.0) {
+            r[y * w + x] = 52; g[y * w + x] = 176; b[y * w + x] = 72;
+          } else if (dOuter <= 1.0) {
+            r[y * w + x] = 138; g[y * w + x] = 38; b[y * w + x] = 38;
+          }
+          const k = y * w + x;
+          gray[k] = r[k] * 0.299 + g[k] * 0.587 + b[k] * 0.114;
+        }
+      }
+      return { r, g, b, gray, w, h };
+    };
+    const eDet = findPlateEllipse(buildMovingEdgeMap(mkFrame(112), mkFrame(172)), { minNormDiam: 0.08, maxNormDiam: 0.36 });
+
+    // Part B: 3D Pose sensor fusion rejecting rogue 21 cm single-sleeve reading on A & 60 cm green-ring reading on B
+    const fps = 20;
+    const times = Array.from({ length: 65 }, (_, i) => i / fps);
+    // Clip A: 0.49 m conventional pull in 1.80s (0.50->2.30s) + 0.60s top-hold tremor (2.30->2.90s), camera scale = 3.25 m/normY
+    const poseSamplesA = times.map((t) => {
+      const p = smoothRamp(t, 0.50, 2.30);
+      const tremor = t > 2.30 ? 0.006 * smoothRamp(t, 2.30, 2.90) : 0;
+      const barNormY = 0.34 + (0.49 / 3.25) * p + tremor;
+      const hipY2 = 1 - (barNormY + 0.03);
+      const shY2 = hipY2 - (0.515 / 3.25) * (0.60 + 0.40 * p);
+      const knY2 = hipY2 + (0.425 / 3.25);
+      const anY2 = knY2 + (0.420 / 3.25);
+      const L = Array.from({ length: 33 }, () => ({ x: 0.45, y: 0.5, z: 0, visibility: 0.92 }));
+      const W = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0.92 }));
+      L[11] = { x: 0.41, y: shY2, visibility: 0.95 }; L[12] = { x: 0.49, y: shY2, visibility: 0.95 };
+      L[23] = { x: 0.42, y: hipY2, visibility: 0.95 }; L[24] = { x: 0.48, y: hipY2, visibility: 0.95 };
+      L[25] = { x: 0.42, y: knY2, visibility: 0.95 }; L[26] = { x: 0.48, y: knY2, visibility: 0.95 };
+      L[27] = { x: 0.42, y: anY2, visibility: 0.95 }; L[28] = { x: 0.48, y: anY2, visibility: 0.95 };
+      L[15] = { x: 0.40, y: 1 - barNormY, visibility: 0.94 }; L[16] = { x: 0.50, y: 1 - barNormY, visibility: 0.94 };
+      L[17] = L[19] = L[15]; L[18] = L[20] = L[16];
+      // 3D world landmarks: hip extends from 85° -> 174° at t = 2.30s
+      const hipRad = ((85 + 89 * p) * Math.PI) / 180;
+      W[23] = { x: -0.10, y: 0, z: 0 }; W[24] = { x: 0.10, y: 0, z: 0 };
+      W[11] = { x: -0.14, y: -0.515 * Math.sin(hipRad * 0.5), z: -0.515 * Math.cos(hipRad * 0.5) };
+      W[12] = { x: 0.14, y: W[11].y, z: W[11].z };
+      if (p >= 0.96) { W[11] = { x: -0.14, y: -0.512, z: -0.04 }; W[12] = { x: 0.14, y: -0.512, z: -0.04 }; }
+      W[25] = { x: -0.10, y: 0.425, z: 0.03 * (1 - p) }; W[26] = { x: 0.10, y: 0.425, z: 0.03 * (1 - p) };
+      W[27] = { x: -0.10, y: 0.845, z: 0 }; W[28] = { x: 0.10, y: 0.845, z: 0 };
+      W[15] = { x: -0.18, y: 0.45 - 0.49 * p, z: 0 }; W[16] = { x: 0.18, y: 0.45 - 0.49 * p, z: 0 };
+      return { time: t, landmarks: L, worldLandmarks: W };
+    });
+    const poseA = computePoseBiomechanicsFromLandmarks(poseSamplesA, times, 720, 1280, fps);
+    // Single-sleeve rigid track on far right sleeve (x = 0.68, foreshortened to 0.78x of center travel!)
+    const farSleevePts = enrichTrackPoints(times.map((t) => {
+      const p = smoothRamp(t, 0.50, 2.30);
+      const tremor = t > 2.30 ? 0.006 * smoothRamp(t, 2.30, 2.90) : 0;
+      return { time: t, x: 0.68, y: 0.28 + 0.78 * (0.49 / 3.25) * p + tremor, confidence: 0.94 };
+    }), fps);
+    const baseRepsA = refineFloorStartReps(detectReps(farSleevePts, 'concentricFirst', 3.2), farSleevePts, 3.2);
+    const fusedA = applyPoseToAnalysis({
+      sampleFPS: fps,
+      motionPattern: 'concentricFirst',
+      points: farSleevePts,
+      hasReliableBarTrack: true,
+      trackingSource: 'autoBar',
+      rigidDiagnostics: { isDualSleeveCenter: false },
+      detectedReps: baseRepsA,
+      selectedRepIndex: 0,
+      markers: baseRepsA[0].markers,
+    }, poseA);
+    // Attach a deliberately broken 21 cm single-plate calibration (`metersPerNormY = 1.40`) -> Pose 3D must rescue it to ~49 cm!
+    const clipA = {
+      ...fusedA,
+      duration: 3.2,
+      plateCalibration: { source: 'auto', metersPerNormY: 1.40, plateUnitsPerNormY: 1.40 / 0.45, plateDiameterMeters: 0.45, dualSleeve: false },
+    };
+    const cmpCheck = compareMetrics(clipA, clipA);
+    const romCmA = Math.round((cmpCheck.metricsA.displacementMeters || 0) * 100);
+    const lockA = clipA.markers.lockout;
+
+    assert(
+      'pose3d_and_oblique_green_plate_fusion',
+      Boolean(eDet && Math.abs(eDet.b - 36) <= 3)
+        && Math.abs(lockA - 2.30) <= 0.12
+        && romCmA >= 44 && romCmA <= 54,
+      `outerRedRimB=${eDet?.b?.toFixed(1)}px (exp 36, NOT 24.4 green!) lockA=${lockA.toFixed(2)}s (exp ~2.30s, NOT 2.90s) romA=${romCmA}cm (exp ~49cm, NOT 21cm)`
     );
   }
 

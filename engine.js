@@ -639,7 +639,7 @@ export function findEccentricRepStart(points, lowerBound, bottomTime, postLockou
   return Math.max(lowerBound, Math.min(repStart, bottomTime - 0.10));
 }
 
-export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = null } = {}) {
+export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = null, poseAngles = null } = {}) {
   const n = points ? points.length : 0;
   if (n < 4) return Math.max(onsetTime + 0.12, boundTime);
   const K = buildKinematicTrace(points);
@@ -718,6 +718,19 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
     }
   }
 
+  // Optional 3D Pose joint-extension readiness check (standing hip & knee extension or press elbow lockout)
+  const hasHipKneeAngles = Boolean(
+    poseAngles?.times?.length === n
+    && Array.isArray(poseAngles.hipDeg)
+    && Array.isArray(poseAngles.kneeDeg)
+  );
+  let hipExcursion = 0;
+  if (hasHipKneeAngles) {
+    const h0 = poseAngles.hipDeg[iOnset];
+    const h1 = poseAngles.hipDeg[iTopReach];
+    if (h0 != null && h1 != null) hipExcursion = h1 - h0;
+  }
+
   let lockIdx = iConEnd;
   for (let k = iOnset + 1; k <= iConEnd; k++) {
     if (yTight[k] < floorGateY) continue;
@@ -728,11 +741,50 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
 
     const strictArrest = vSh <= stopVel && (vMd <= stopVel * 1.15 || stepHere <= 0);
 
-    // Smooth post-extension lean-back check (>= 89% height): vertical drive has collapsed into a slow
+    // Cue 1 (3D Pose Joint Extension Arrest): hips & knees have reached full upright extension (>= 166°)
+    // after >= 35° of hip extension and >= 92% bar rise, and joint extension speed has arrested.
+    let poseJointArrest = false;
+    if (!strictArrest && hasHipKneeAngles && hipExcursion >= 35 && fracRise >= 0.92) {
+      const hipNow = poseAngles.hipDeg[k];
+      const kneeNow = poseAngles.kneeDeg[k];
+      const kAhead = Math.min(iConEnd, k + kMed);
+      const dtA = Math.max(0.05, times[kAhead] - times[k]);
+      const hipRate = hipNow != null && poseAngles.hipDeg[kAhead] != null
+        ? (poseAngles.hipDeg[kAhead] - hipNow) / dtA
+        : 99;
+      if (
+        hipNow != null && kneeNow != null
+        && hipNow >= 166 && kneeNow >= 164
+        && hipRate <= 8
+        && vSh <= Math.min(peakV * 0.13, vCore * 0.18)
+      ) {
+        poseJointArrest = true;
+      }
+    }
+
+    // Cue 2 (Top-Plateau Micro-Tremor Arrest at >= 93.5% height): on maximal pulls (e.g. 210 kg deadlift),
+    // standing tremor or asymmetric sleeve leveling can keep micro-drifting <= 6.5% over >= 0.34s after true lockout.
+    let plateauTremorArrest = false;
+    if (!strictArrest && !poseJointArrest && fracRise >= 0.935 && k < iTopReach) {
+      const remRise = Math.max(0, yTight[iTopReach] - yTight[k]);
+      const remTime = Math.max(1e-3, times[iTopReach] - times[k]);
+      let maxRemV = 0;
+      for (let m = k; m < iTopReach; m++) maxRemV = Math.max(maxRemV, forwardVel(m, kShort));
+      if (
+        remTime >= 0.34
+        && vSh <= Math.min(peakV * 0.13, vCore * 0.18)
+        && maxRemV <= Math.min(peakV * 0.16, vCore * 0.22)
+        && (remRise / remTime) <= vCore * 0.13
+      ) {
+        plateauTremorArrest = true;
+      }
+    }
+
+    // Cue 3 (Smooth post-extension lean-back check at >= 89% height): vertical drive has collapsed into a slow
     // backward torso lean without necessarily hitting v = 0 first. Measure to `iTopReach` (not `iConEnd`)
     // so a static standing hold at the top never looks like a long creep tail!
     let leanBackArrest = false;
-    if (!strictArrest && fracRise >= 0.89 && k < iTopReach) {
+    if (!strictArrest && !poseJointArrest && !plateauTremorArrest && fracRise >= 0.89 && k < iTopReach) {
       const remRise = Math.max(0, yTight[iTopReach] - yTight[k]);
       const remHoriz = Math.abs(xsTight[iTopReach] - xsTight[k]);
       const remTime = Math.max(1e-3, times[iTopReach] - times[k]);
@@ -756,7 +808,7 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
       leanBackArrest = horizLeanDominated || tailCreepCollapse;
     }
 
-    if (!strictArrest && !leanBackArrest) continue;
+    if (!strictArrest && !poseJointArrest && !plateauTremorArrest && !leanBackArrest) continue;
 
     const riseSoFar = Math.max(1e-4, yTight[k] - baseY);
     const nearFullExtension = fracRise >= 0.86;
@@ -774,8 +826,8 @@ export function findConcentricLockout(points, onsetTime, boundTime, { minTopY = 
 
       if (nearFullExtension) {
         // Once >= 86% of vertical rise is complete and speed arrested, an immediate <= 12.5% creep from
-        // backward torso lean / lumbar hyperextension / subtle shrug is NOT a resumed concentric drive
-        // unless vertical speed strongly re-accelerates without horizontal lean dominating.
+        // backward torso lean / lumbar hyperextension / subtle shrug / top tremor is NOT a resumed concentric
+        // drive unless vertical speed strongly re-accelerates without horizontal lean dominating.
         const strongVerticalReaccel = vM > Math.max(peakV * 0.24, vCore * 0.34, stopVel * 3.0)
           && gain > conRise * 0.05
           && horizShift < Math.max(0.015, gain * 1.10);
@@ -1469,17 +1521,131 @@ function romVelocityScaleFactor(romMeters, typicalROM) {
   return Math.pow(Math.max(0.58, Math.min(1.32, romMeters / typicalROM)), 0.65);
 }
 
-export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, plateUnitsOverride = null } = {}) {
+/**
+ * Sensor-fuses 3D Pose Biomechanical Scale (`clip.pose.poseScale`, measured directly at the lifter /
+ * barbell-center depth plane Z_lifter) with Projective Plate Calibration (`clip.plateCalibration`),
+ * rejecting physically impossible single-sleeve perspective or inner-change-plate outliers.
+ */
+export function resolveClipMetricCalibration(clip, dispNorm, {
+  plateUnitsOverride = null,
+  plateDiameterMetersOverride = null,
+  metersPerNormYOverride = null,
+} = {}) {
+  if (Number.isFinite(metersPerNormYOverride) && metersPerNormYOverride > 0) {
+    const dM = plateDiameterMetersOverride || 0.45;
+    return {
+      metersPerNormY: metersPerNormYOverride,
+      plateUnitsPerNormY: metersPerNormYOverride / dM,
+      plateDiameterMeters: dM,
+      calibrationMethod: 'pose3D',
+    };
+  }
+
+  const cal = clip?.plateCalibration && !clip.plateCalibration.failed ? clip.plateCalibration : null;
+  const pose = clip?.pose || null;
+  const poseScale = pose?.poseScale?.metersPerNormY > 0 ? pose.poseScale : null;
+
+  const rawPlateUnits = plateUnitsOverride ?? extractPlateUnitsScale(cal);
+  let plateScaleM = null;
+  let diamMeters = plateDiameterMetersOverride ?? cal?.plateDiameterMeters ?? 0.45;
+  if (rawPlateUnits != null && rawPlateUnits > 0) {
+    const dispP = dispNorm * rawPlateUnits;
+    if (!plateDiameterMetersOverride && !cal?.plateDiameterMeters && dispP > 2.15) diamMeters = 0.35;
+    plateScaleM = rawPlateUnits * diamMeters;
+  }
+
+  if (poseScale && dispNorm > 0.015) {
+    const romPose = dispNorm * poseScale.metersPerNormY;
+    // Joint-angle biomechanical ROM bounds prevent floor-rack half-steps (e.g. 21 cm deadlift) and
+    // small inner change-plate rings (e.g. 60 cm wide-stance sumo deadlift) from corrupting m/s.
+    let minRom = 0.16;
+    let maxRom = 0.85;
+    const ang = pose?.angles;
+    if (ang?.times?.length && clip?.markers) {
+      const i0 = firstIndexAtOrAfter(ang.times, clip.markers.concentricOnset);
+      const i1 = lastIndexAtOrBefore(ang.times, clip.markers.lockout);
+      const dHip = (ang.hipDeg?.[i1] ?? 0) - (ang.hipDeg?.[i0] ?? 0);
+      const dKnee = (ang.kneeDeg?.[i1] ?? 0) - (ang.kneeDeg?.[i0] ?? 0);
+      if (clip.motionPattern === 'concentricFirst' && (dHip >= 35 || dKnee >= 30)) {
+        const isWideSumo = (pose.stanceWidthRatio ?? 1.2) >= 1.80;
+        minRom = isWideSumo ? 0.28 : 0.34;
+        maxRom = isWideSumo ? 0.52 : 0.66;
+      } else if (clip.motionPattern === 'eccentricFirst' && dKnee >= 48 && dHip >= 38) {
+        minRom = 0.34;
+        maxRom = 0.78;
+      }
+    }
+
+    if (plateScaleM != null && plateScaleM > 0) {
+      const romPlate = dispNorm * plateScaleM;
+      const inBounds = romPlate >= minRom && romPlate <= maxRom;
+      const relDiff = Math.abs(romPlate - romPose) / Math.max(0.12, romPose);
+      let fusedM;
+      let method;
+      if (cal?.dualSleeve && inBounds && relDiff <= 0.32) {
+        const wPose = 0.38 * Math.min(1, poseScale.confidence || 0.7);
+        fusedM = Math.exp(wPose * Math.log(poseScale.metersPerNormY) + (1 - wPose) * Math.log(plateScaleM));
+        method = 'pose3D+dualSleeve3D';
+      } else if (inBounds && relDiff <= 0.26) {
+        const wPose = 0.52 * Math.min(1, (poseScale.confidence || 0.7) + 0.15);
+        fusedM = Math.exp(wPose * Math.log(poseScale.metersPerNormY) + (1 - wPose) * Math.log(plateScaleM));
+        method = 'pose3D+plate';
+      } else {
+        // Single-sleeve plate scale violated 3D body-plane geometry -> anchor to 3D Pose at Z_lifter!
+        const clampedPlateM = Math.max(minRom, Math.min(maxRom, romPlate)) / dispNorm;
+        fusedM = 0.85 * poseScale.metersPerNormY + 0.15 * clampedPlateM;
+        method = 'pose3D';
+      }
+      return {
+        metersPerNormY: fusedM,
+        plateUnitsPerNormY: fusedM / diamMeters,
+        plateDiameterMeters: diamMeters,
+        calibrationMethod: method,
+      };
+    }
+
+    if (poseScale.confidence >= 0.38) {
+      return {
+        metersPerNormY: poseScale.metersPerNormY,
+        plateUnitsPerNormY: poseScale.metersPerNormY / 0.45,
+        plateDiameterMeters: 0.45,
+        calibrationMethod: 'pose3D',
+      };
+    }
+  }
+
+  if (plateScaleM != null && plateScaleM > 0) {
+    return {
+      metersPerNormY: plateScaleM,
+      plateUnitsPerNormY: rawPlateUnits,
+      plateDiameterMeters: diamMeters,
+      calibrationMethod: cal?.dualSleeve ? 'dualSleeve3D' : (cal?.source || 'samePlate'),
+    };
+  }
+
+  return null;
+}
+
+export function computeClipMetrics(clip, {
+  plateDiameterMetersOverride = null,
+  plateUnitsOverride = null,
+  metersPerNormYOverride = null,
+} = {}) {
   const anc = getRepAnchors(clip);
   const ecc = anc.eccDuration;
   const con = anc.conDuration;
   const total = anc.totalDuration;
-  const cal = clip.plateCalibration && !clip.plateCalibration.failed ? clip.plateCalibration : null;
 
   const curve = analyzeConcentricCurve(clip.points, anc.bottom, anc.lockout);
   const dispNorm = curve.dispNorm;
 
-  const plateUnitsPerNormY = plateUnitsOverride ?? extractPlateUnitsScale(cal);
+  const resolvedCal = resolveClipMetricCalibration(clip, dispNorm, {
+    plateUnitsOverride,
+    plateDiameterMetersOverride,
+    metersPerNormYOverride,
+  });
+
+  const plateUnitsPerNormY = resolvedCal?.plateUnitsPerNormY ?? null;
   let mcv = null;
   let peak = null;
   let minSticky = null;
@@ -1488,13 +1654,10 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
   let meanVelocityPlates = null;
   let effectiveScaleMeters = null;
 
-  if (plateUnitsPerNormY != null && plateUnitsPerNormY > 0) {
-    dispPlates = dispNorm * plateUnitsPerNormY;
-    const diamMeters = plateDiameterMetersOverride
-      ?? cal?.plateDiameterMeters
-      ?? (dispPlates > 2.15 ? 0.35 : 0.45);
-    const scale = plateUnitsPerNormY * diamMeters;
+  if (resolvedCal && resolvedCal.metersPerNormY > 0) {
+    const scale = resolvedCal.metersPerNormY;
     effectiveScaleMeters = scale;
+    dispPlates = dispNorm * plateUnitsPerNormY;
 
     const steps = Math.max(20, Math.round(con * 50));
     const vels = [];
@@ -1538,6 +1701,7 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
     meanVelocityPlates,
     plateUnitsPerNormY,
     metersPerNormY: effectiveScaleMeters,
+    calibrationMethod: resolvedCal?.calibrationMethod || 'timing',
     meanConcentricVelocity: mcv,
     romNormalizedVelocity: speedForRPE,
     peakConcentricVelocity: peak,
@@ -1551,13 +1715,12 @@ export function computeClipMetrics(clip, { plateDiameterMetersOverride = null, p
 }
 
 /**
- * Compares both reps assuming the outer plates have the SAME physical diameter across Video A and
- * Video B:
- *  - Relative bar speed `v_B / v_A` is computed across the full concentric curve in plate-diameter
- *    units (plate diameter D, camera distance, and zoom cancel identically).
- *  - RPE and cross-stance effort (`effortSpeedRatio`) account for actual measured bar travel via
- *    Newtonian ROM scaling (`v / √(D / D_ref)`), so a shorter-ROM variant (e.g. Sumo deadlift) that
- *    reaches lockout faster is never falsely rated higher RPE than a longer-ROM Conventional pull.
+ * Compares both reps using 3D Pose + Projective Bar-Center Sensor Fusion (with dual-sleeve 3D harmonic
+ * plate scale and same-plate fallback when pose is unavailable):
+ *  - Compensates for oblique camera yaw, camera pitch, and camera distance differences between A & B
+ *    by anchoring metric scale at the barbell's 3D center depth plane Z_lifter.
+ *  - Normalizes RPE and cross-stance effort (`effortSpeedRatio`) for actual measured bar travel
+ *    (`(D / D_ref)^0.65`) so shorter-ROM variants (e.g. Sumo vs Conventional) are compared fairly.
  */
 export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffset = 0) {
   const sameCamera = Boolean(
@@ -1571,22 +1734,50 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     else if (uB && !uA) uA = uB;
   }
 
-  // Enforce a single shared physical plate diameter D across A & B (same-plate invariant).
+  const poseScaleA = clipA?.pose?.poseScale;
+  const poseScaleB = clipB?.pose?.poseScale;
+  const bothPose3D = Boolean(
+    poseScaleA?.metersPerNormY > 0 && poseScaleB?.metersPerNormY > 0
+    && (poseScaleA.confidence ?? 0) >= 0.40 && (poseScaleB.confidence ?? 0) >= 0.40
+  );
+
+  // Enforce a single shared physical plate diameter D across A & B when plate-calibrated without pose.
   let sharedPlateDiameterMeters = 0.45;
-  if (uA && uB) {
+  if (uA && uB && !bothPose3D) {
     const preA = computeClipMetrics(clipA, { plateUnitsOverride: uA, plateDiameterMetersOverride: 0.45 });
     const preB = computeClipMetrics(clipB, { plateUnitsOverride: uB, plateDiameterMetersOverride: 0.45 });
     const avgPlates = 0.5 * ((preA.displacementPlates || 1) + (preB.displacementPlates || 1));
     if (avgPlates > 2.15) sharedPlateDiameterMeters = 0.35;
   }
 
+  // When 3D Pose skeleton ruler (`bodyRulerNormY`) is present on both clips, couple their relative
+  // camera-depth ratio directly through the lifter's foreshortening-corrected 3D bone lengths so
+  // camera angle / zoom changes between Video A and Video B cancel cleanly!
+  let mOverrideA = null;
+  let mOverrideB = null;
+  if (bothPose3D && poseScaleA.bodyRulerNormY > 0 && poseScaleB.bodyRulerNormY > 0) {
+    const initA = computeClipMetrics(clipA, { plateUnitsOverride: uA });
+    const initB = computeClipMetrics(clipB, { plateUnitsOverride: uB });
+    if (initA.metersPerNormY > 0 && initB.metersPerNormY > 0) {
+      // Shared lifter effective 1-meter body unit (geometric mean across A & B) enforces exact
+      // relative depth consistency Z_B / Z_A = bodyRuler_A / bodyRuler_B while preserving metric m/s!
+      const kBodyA = initA.metersPerNormY * poseScaleA.bodyRulerNormY;
+      const kBodyB = initB.metersPerNormY * poseScaleB.bodyRulerNormY;
+      const kShared = Math.sqrt(kBodyA * kBodyB);
+      mOverrideA = 0.65 * (kShared / poseScaleA.bodyRulerNormY) + 0.35 * initA.metersPerNormY;
+      mOverrideB = 0.65 * (kShared / poseScaleB.bodyRulerNormY) + 0.35 * initB.metersPerNormY;
+    }
+  }
+
   const mA = computeClipMetrics(clipA, {
     plateUnitsOverride: uA,
     plateDiameterMetersOverride: uA && uB ? sharedPlateDiameterMeters : null,
+    metersPerNormYOverride: mOverrideA,
   });
   const mB = computeClipMetrics(clipB, {
     plateUnitsOverride: uB,
     plateDiameterMetersOverride: uA && uB ? sharedPlateDiameterMeters : null,
+    metersPerNormYOverride: mOverrideB,
   });
 
   const sharedProfile = mA.profile.id === mB.profile.id
@@ -1594,12 +1785,17 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     : chooseRPEProfile(clipA.motionPattern, mA.displacementMeters ?? mB.displacementMeters);
   const bothMetric = mA.isMetricCalibrated && mB.isMetricCalibrated;
 
-  // Exact physical relative bar speed ratio v_B / v_A under the same-plate assumption:
   let relativeSpeedRatio;
   let relativeSpeedBasis;
-  if (bothMetric && mA.meanVelocityPlates > 1e-4 && mB.meanVelocityPlates > 1e-4) {
-    relativeSpeedRatio = mB.meanVelocityPlates / mA.meanVelocityPlates;
-    relativeSpeedBasis = 'samePlate';
+  if (bothMetric && mA.meanConcentricVelocity > 1e-4 && mB.meanConcentricVelocity > 1e-4) {
+    relativeSpeedRatio = mB.meanConcentricVelocity / mA.meanConcentricVelocity;
+    if (bothPose3D) {
+      relativeSpeedBasis = 'pose3D';
+    } else if (clipA?.plateCalibration?.dualSleeve && clipB?.plateCalibration?.dualSleeve) {
+      relativeSpeedBasis = 'samePlate';
+    } else {
+      relativeSpeedBasis = 'samePlate';
+    }
   } else if (
     sameCamera
     && clipA?.hasReliableBarTrack
@@ -1662,6 +1858,7 @@ export function compareMetrics(clipA, clipB, anchorClipARPE = null, personalOffs
     metricsA: mA,
     metricsB: mB,
     bothMetric,
+    bothPose3D,
     sharedPlateDiameterMeters,
     relativeSpeedRatio,
     relativeSpeedChangePct,
@@ -2136,15 +2333,21 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   const frames = new Array(frameCount);
   const times = new Array(frameCount);
 
-  // Optional 20-tile storyboard + 1 high-res plate frame captured in the SAME single pass (zero extra seeks!).
+  // Optional 20-tile storyboard + 1 high-res plate frame + ~28 upright pose canvases captured in the SAME single pass (zero extra seeks!).
   const VISION_TILES = 20;
+  const POSE_SAMPLES = 14;
   const visionIdxSet = new Map();
+  const poseIdxSet = new Set();
   let hiResIdx = -1;
   let visionRaw = null;
+  const rawPoseSnapshots = [];
   if (captureVision && typeof document !== 'undefined') {
     for (let k = 0; k < VISION_TILES; k++) {
       const idx = Math.min(frameCount - 1, Math.round((k / (VISION_TILES - 1)) * (frameCount - 1)));
       if (!visionIdxSet.has(idx)) visionIdxSet.set(idx, k);
+    }
+    for (let k = 0; k < POSE_SAMPLES; k++) {
+      poseIdxSet.add(Math.min(frameCount - 1, Math.round((k / (POSE_SAMPLES - 1)) * (frameCount - 1))));
     }
     hiResIdx = Math.min(frameCount - 1, Math.round(frameCount * 0.55));
     visionRaw = { tiles: [], hiResCanvas: null, hiResTime: gridTimes[hiResIdx] || 0 };
@@ -2170,6 +2373,15 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
         tc.height = Math.max(32, Math.round(vh * s));
         tc.getContext('2d').drawImage(v, 0, 0, tc.width, tc.height);
         visionRaw.tiles.push({ index: i, time: gridTimes[i], canvas: tc });
+      }
+      if (poseIdxSet.has(i)) {
+        const vw = v.videoWidth || 720, vh = v.videoHeight || 1280;
+        const s = Math.min(1, 256 / Math.max(vw, vh));
+        const pc = document.createElement('canvas');
+        pc.width = Math.max(32, Math.round(vw * s));
+        pc.height = Math.max(32, Math.round(vh * s));
+        pc.getContext('2d').drawImage(v, 0, 0, pc.width, pc.height);
+        rawPoseSnapshots.push({ time: gridTimes[i], canvas: pc });
       }
       if (i === hiResIdx) {
         const vw = v.videoWidth || 720, vh = v.videoHeight || 1280;
@@ -2203,13 +2415,27 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   }
   const perceptualHash = computeVideoPerceptualHash(frames, w, h);
 
+  let poseFrames = null;
+  if (rawPoseSnapshots.length >= 5) {
+    rawPoseSnapshots.sort((a, b) => a.time - b.time);
+    poseFrames = rawPoseSnapshots.map((snap) => {
+      if (!rotation) return snap;
+      const [pw, ph] = orientedSize(snap.canvas.width, snap.canvas.height, rotation);
+      const rc = document.createElement('canvas');
+      rc.width = pw;
+      rc.height = ph;
+      drawVideoOriented(rc.getContext('2d'), snap.canvas, rotation, pw, ph);
+      return { time: snap.time, canvas: rc };
+    });
+  }
+
   // Stage 1: Compute horizontal-edge moving-pixel vertical optical flow (ignores vertical rack posts & static torso!)
   const flowRaw = extractVerticalOpticalFlowTrack(frames, times, w, h);
   const flowPoints = enrichTrackPoints(flowRaw, sampleFPS);
   if (onProgress) onProgress(0.74);
 
-  // Stage 2: Search for a genuine 2D-corner rigid barbell/plate patch whose vertical trajectory
-  // stays tightly locked (r >= 0.90, low residual) to global barbell optical flow across the ENTIRE clip!
+  // Stage 2: Search for genuine 2D-corner rigid barbell/plate patches (including dual-sleeve 3D projective center)
+  // whose vertical trajectory stays tightly locked (r >= 0.88, low residual) to global barbell optical flow!
   const rigidResult = findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPoints);
   if (onProgress) onProgress(0.92);
 
@@ -2220,7 +2446,7 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   if (rigidResult && rigidResult.isReliableBarLock) {
     chosenPoints = rigidResult.points;
     hasReliableBarTrack = true;
-    trackingSource = 'autoBar';
+    trackingSource = rigidResult.isDualSleeveCenter ? 'dualSleeve3DBar' : 'autoBar';
   } else {
     chosenPoints = flowPoints;
     hasReliableBarTrack = false;
@@ -2234,9 +2460,6 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
   const repSignal = useRigidForReps ? chosenPoints : flowPoints;
   const motionPattern = classifyMotionPattern(repSignal);
   let reps = detectReps(repSignal, motionPattern, duration);
-  // Floor-start lifts (deadlifts, cleans…): lift-off (plates break the floor) and lockout are
-  // re-read from the signal the bar speed is measured on, so drive timing and m/s always describe
-  // the same motion, and setup wobbles can't be taken for the start of the pull.
   if (motionPattern === 'concentricFirst') {
     reps = refineFloorStartReps(reps, chosenPoints, duration);
   }
@@ -2261,6 +2484,7 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
     rigidDiagnostics: rigidResult ? {
       flowCorr: rigidResult.flowCorr, maxResidualRatio: rigidResult.maxResidualRatio, meanZNCC: rigidResult.meanZNCC,
       vertROM: rigidResult.vertROM, vertRatio: rigidResult.vertRatio, maxStepY: rigidResult.maxStepY, jitterRMS: rigidResult.jitterRMS,
+      isDualSleeveCenter: Boolean(rigidResult.isDualSleeveCenter),
     } : null,
     points: chosenPoints,
     repSignalSource: repSignal === flowPoints ? 'flow' : 'rigid',
@@ -2271,7 +2495,95 @@ export async function analyzeVideoAuto(video, onProgress, { rotation: forcedRota
     trackingSource,
     hasReliableBarTrack,
     visionRaw,
+    _poseFrames: poseFrames,
     _internal: captureVision ? { frames, times, w, h, sampleFPS, duration } : null,
+  };
+}
+
+/**
+ * Fuses on-device 3D BlazePose biomechanics (`pose`) into `analysis`:
+ *   1. Projects off-center single-sleeve rigid tracks onto the barbell's 3D center depth plane Z_lifter
+ *      (cancelling oblique camera yaw magnification while preserving sub-pixel ZNCC smoothness), or
+ *      upgrades flow-only tracks to 3D grip-center tracking when confident.
+ *   2. Refines lockout timestamps using 3D hip & knee joint extension angles so standing top holds
+ *      stop right at anatomical lockout.
+ */
+export function applyPoseToAnalysis(analysis, pose) {
+  if (!analysis || !pose) return analysis;
+  let { points, hasReliableBarTrack, trackingSource, detectedReps, selectedRepIndex } = analysis;
+  const sampleFPS = analysis.sampleFPS || 20;
+  const duration = analysis._internal?.duration || Math.max(0.5, ...(points || []).map((p) => p.time));
+
+  // 1. Project single-sleeve rigid track amplitude onto Z_lifter (lifter's hands at bar center),
+  //    or upgrade optical-flow fallback to pose grip tracking when confident.
+  if (pose.gripPoints?.length === points?.length && (pose.meanGripConf ?? 0) >= 0.60) {
+    const gripYs = pose.gripPoints.map((p) => p.smoothY);
+    const barYs = points.map((p) => p.smoothY);
+    const fit = pearsonAndResidual(gripYs, barYs);
+
+    if (hasReliableBarTrack && !analysis.rigidDiagnostics?.isDualSleeveCenter && fit.r >= 0.88) {
+      const meanX = points.reduce((s, p) => s + (p.x ?? 0.5), 0) / points.length;
+      const gripX = pose.gripPoints.reduce((s, p) => s + (p.x ?? 0.5), 0) / pose.gripPoints.length;
+      // If tracked patch sits out on one lateral sleeve away from the lifter's midline, rescale its
+      // vertical excursion to the barbell center plane Z_lifter while keeping ZNCC sub-pixel precision!
+      if (Math.abs(meanX - gripX) >= 0.14) {
+        const m = analysis.markers;
+        const barDisp = Math.abs((interpolatePoint(points, m.lockout)?.smoothY ?? 0) - (interpolatePoint(points, m.concentricOnset)?.smoothY ?? 0));
+        const gripDisp = Math.abs((interpolatePoint(pose.gripPoints, m.lockout)?.smoothY ?? 0) - (interpolatePoint(pose.gripPoints, m.concentricOnset)?.smoothY ?? 0));
+        if (barDisp > 0.03 && gripDisp > 0.03) {
+          const depthRatio = Math.max(0.72, Math.min(1.38, gripDisp / barDisp));
+          const anchorY = interpolatePoint(points, m.concentricOnset)?.smoothY ?? barYs[0];
+          const gripAnchorY = interpolatePoint(pose.gripPoints, m.concentricOnset)?.smoothY ?? gripYs[0];
+          const projectedRaw = points.map((pt, i) => {
+            const yProj = gripAnchorY + (pt.y - anchorY) * depthRatio;
+            return {
+              time: pt.time,
+              x: pt.x, // preserve visual bar-path dot anchor on the tracked sleeve/bar
+              y: yProj,
+              smoothY: yProj,
+              velocityNormY: 0,
+              confidence: pt.confidence,
+              centerX: pose.gripPoints[i].x,
+            };
+          });
+          points = enrichTrackPoints(projectedRaw, sampleFPS);
+          trackingSource = 'pose3D+rigidBar';
+        }
+      }
+    } else if (!hasReliableBarTrack && (pose.meanGripConf ?? 0) >= 0.66 && fit.r >= 0.82) {
+      points = pose.gripPoints;
+      hasReliableBarTrack = true;
+      trackingSource = 'pose3DGrip';
+    }
+  }
+
+  // 2. Refine lockout on every rep with 3D hip & knee joint extension angles!
+  if (pose.angles?.times?.length === points?.length && Array.isArray(detectedReps) && detectedReps.length > 0) {
+    detectedReps = detectedReps.map((rep, ord) => {
+      const nextOnset = ord + 1 < detectedReps.length ? detectedReps[ord + 1].markers.repStart - 0.08 : duration;
+      const bound = Math.min(duration, Math.max(rep.markers.lockout + 0.25, nextOnset));
+      const newLock = findConcentricLockout(points, rep.markers.concentricOnset, bound, {
+        poseAngles: pose.angles,
+      });
+      const m = clampMarkers({
+        repStart: rep.markers.repStart,
+        concentricOnset: rep.markers.concentricOnset,
+        lockout: Math.max(rep.markers.concentricOnset + 0.18, newLock),
+      }, duration);
+      return { ...rep, markers: m };
+    });
+  }
+
+  const idx = Math.min(selectedRepIndex ?? 0, detectedReps.length - 1);
+  return {
+    ...analysis,
+    pose,
+    points,
+    hasReliableBarTrack,
+    trackingSource,
+    detectedReps,
+    selectedRepIndex: idx,
+    markers: detectedReps[idx]?.markers || analysis.markers,
   };
 }
 
@@ -2552,14 +2864,22 @@ export function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPo
       }
     }
     scored.sort((a, b) => b.score - a.score);
-    let added = 0;
-    for (const c of scored) {
-      if (added >= 8) break;
-      if (!candidates.some((p) => p.sIdx === sIdx && Math.hypot(p.x - c.x, p.y - c.y) < 12)) {
-        candidates.push(c);
-        added++;
+    // Ensure spatial coverage across Left (< 0.45w), Center, and Right (> 0.55w) sleeves so oblique
+    // camera angles can lock BOTH sleeves and reconstruct the 3D projective barbell center!
+    const pickZone = (pred, limit) => {
+      let count = 0;
+      for (const c of scored) {
+        if (count >= limit) break;
+        if (!pred(c.x / Math.max(1, w - 1))) continue;
+        if (!candidates.some((p) => p.sIdx === sIdx && Math.hypot(p.x - c.x, p.y - c.y) < 11)) {
+          candidates.push(c);
+          count++;
+        }
       }
-    }
+    };
+    pickZone((nx) => nx < 0.45, 4);
+    pickZone((nx) => nx > 0.55, 4);
+    pickZone(() => true, 4);
   }
 
   if (candidates.length === 0) return null;
@@ -2644,6 +2964,7 @@ export function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPo
     const meanZNCC = confs.reduce((a, b) => a + b, 0) / n;
     const ys = enriched.map((p) => p.smoothY);
     const xs = enriched.map((p) => p.x);
+    const meanX = xs.reduce((a, b) => a + b, 0) / n;
     const vertROM = Math.max(...ys) - Math.min(...ys);
     const horizROM = Math.max(...xs) - Math.min(...xs);
     const vertRatio = vertROM / Math.max(0.018, horizROM);
@@ -2679,6 +3000,7 @@ export function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPo
     const entry = {
       points: enriched,
       ysClean,
+      meanX,
       meanZNCC,
       vertROM,
       vertRatio,
@@ -2687,16 +3009,53 @@ export function findBestRigidBarbellTrack(frames, times, w, h, sampleFPS, flowPo
       maxStepY,
       jitterRMS,
       isReliableBarLock,
+      isDualSleeveCenter: false,
       quality,
     };
     trackedList.push(entry);
     if (!best || quality > best.quality) best = entry;
   }
 
-  // Multi-patch rigid consensus: average mutually locked rigid barbell patches (r >= 0.97 with best)
-  // to suppress sub-pixel noise while keeping the sharpest patch's (x, y) anchor for the bar-path dot.
   if (best && best.isReliableBarLock) {
-    const peers = trackedList.filter((e) => e !== best && e.isReliableBarLock && pearsonAndResidual(e.ysClean, best.ysClean).r >= 0.97);
+    // 1. Dual-Sleeve 3D Projective Barbell Center Reconstruction:
+    //    If both Left (meanX < 0.45) and Right (meanX > 0.55) ends of the rigid barbell locked in phase
+    //    (r >= 0.91, separation >= 0.22), depth Z_s ∝ 1 / Δy_s, so weighting y_L and y_R by
+    //    w_L = Δy_R / (Δy_L + Δy_R) and w_R = Δy_L / (Δy_L + Δy_R) yields the EXACT 3D barbell center
+    //    trajectory at Z_0 = 0.5*(Z_L + Z_R) while cancelling asymmetric sleeve tilt!
+    const reliable = trackedList.filter((e) => e.isReliableBarLock);
+    const bestLeft = reliable
+      .filter((e) => e.meanX <= 0.45)
+      .sort((a, b) => b.quality - a.quality)[0] || null;
+    const bestRight = reliable
+      .filter((e) => e.meanX >= 0.55)
+      .sort((a, b) => b.quality - a.quality)[0] || null;
+
+    if (
+      bestLeft && bestRight
+      && (bestRight.meanX - bestLeft.meanX) >= 0.22
+      && pearsonAndResidual(bestLeft.ysClean.slice(core0, core1 + 1), bestRight.ysClean.slice(core0, core1 + 1)).r >= 0.91
+    ) {
+      const spanL = Math.max(1e-3, bestLeft.vertROM);
+      const spanR = Math.max(1e-3, bestRight.vertROM);
+      const ratioLR = Math.max(spanL, spanR) / Math.min(spanL, spanR);
+      if (ratioLR <= 2.35) {
+        const wL = spanR / (spanL + spanR);
+        const wR = spanL / (spanL + spanR);
+        const centerRaw = times.map((t, i) => {
+          const y = wL * bestLeft.ysClean[i] + wR * bestRight.ysClean[i];
+          const x = best.points[i].x; // keep crisp visual bar-path dot on highest-ZNCC sleeve/hub
+          const conf = 0.5 * (bestLeft.points[i].confidence + bestRight.points[i].confidence);
+          return { time: t, x, y, smoothY: y, velocityNormY: 0, confidence: conf };
+        });
+        best.points = enrichTrackPoints(centerRaw, sampleFPS);
+        best.vertROM = (2 * spanL * spanR) / (spanL + spanR);
+        best.isDualSleeveCenter = true;
+        return best;
+      }
+    }
+
+    // 2. Single-zone multi-patch consensus: suppress sub-pixel noise across co-located patches
+    const peers = reliable.filter((e) => e !== best && Math.abs(e.meanX - best.meanX) < 0.20 && pearsonAndResidual(e.ysClean, best.ysClean).r >= 0.97);
     if (peers.length >= 1) {
       const group = [best, ...peers.slice(0, 4)];
       const baseMin = Math.min(...best.ysClean);
@@ -2996,22 +3355,32 @@ export function buildMovingEdgeMap(F, G) {
   const mag = new Float32Array(n);
   const gxA = new Float32Array(n);
   const gyA = new Float32Array(n);
+  const sobelAt = (plane, k) => {
+    const gx = (plane[k - w + 1] + 2 * plane[k + 1] + plane[k + w + 1]) - (plane[k - w - 1] + 2 * plane[k - 1] + plane[k + w - 1]);
+    const gy = (plane[k + w - 1] + 2 * plane[k + w] + plane[k + w + 1]) - (plane[k - w - 1] + 2 * plane[k - w] + plane[k - w + 1]);
+    return [gx, gy, Math.hypot(gx, gy) / 4];
+  };
   for (let y = 2; y < h - 2; y++) {
     for (let x = 2; x < w - 2; x++) {
       const k = y * w + x;
-      // 3×3 mean temporal change around the pixel
       let ch = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const row = k + dy * w;
         ch += diff[row - 1] + diff[row] + diff[row + 1];
       }
       ch /= 9;
-      if (ch < 12) continue;
-      // Sobel gradient on luma
-      const gr = F.gray;
-      const gx = (gr[k - w + 1] + 2 * gr[k + 1] + gr[k + w + 1]) - (gr[k - w - 1] + 2 * gr[k - 1] + gr[k + w - 1]);
-      const gy = (gr[k + w - 1] + 2 * gr[k + w] + gr[k + w + 1]) - (gr[k - w - 1] + 2 * gr[k - w] + gr[k - w + 1]);
-      const m = Math.hypot(gx, gy) / 4;
+      if (ch < 11) continue;
+      // Multi-channel RGB + Luma Sobel: dark red 25 kg or blue 20 kg plates against iso-luminant dark
+      // gym walls/floors vanish in grayscale luma but produce strong R/G/B channel edges!
+      let [gx, gy, m] = sobelAt(F.gray, k);
+      if (F.r && F.g && F.b) {
+        const [rx, ry, rm] = sobelAt(F.r, k);
+        const [ggx, ggy, gm] = sobelAt(F.g, k);
+        const [bx, by, bm] = sobelAt(F.b, k);
+        if (rm * 0.86 > m) { gx = rx * 0.86; gy = ry * 0.86; m = rm * 0.86; }
+        if (gm * 0.86 > m) { gx = ggx * 0.86; gy = ggy * 0.86; m = gm * 0.86; }
+        if (bm * 0.86 > m) { gx = bx * 0.86; gy = by * 0.86; m = bm * 0.86; }
+      }
       if (m < 9) continue;
       mag[k] = m;
       gxA[k] = gx;
@@ -3075,34 +3444,35 @@ function scoreEllipse(E, cx, cy, a, b, minInFrame = 0.55) {
 }
 
 /**
- * Finds the best plate-like ellipse in a moving-edge map. Candidates are seeded from vertical
- * pairs of horizontal moving edges (the plate's top & bottom rims), which keeps the search fast,
- * then refined locally. Returns vertical semi-axis `b` = true plate radius in pixels even when the
- * camera sees the plate obliquely (yaw foreshortens only the horizontal axis).
+ * Finds the best outer plate ellipse in a moving-edge map (optionally restricted to `opts.xBand`).
+ * Supports steep oblique camera yaw (`a / b` down to `0.24`, i.e. ~76° off face-on) and performs
+ * spatial+radius non-maximum suppression BEFORE top-pool refinement so smaller outer change plates
+ * (e.g. 305 mm green 10 kg disc in front of 450 mm red 25 kg plates) never crowd out the true 450 mm rim.
  */
 export function findPlateEllipse(E, opts = {}) {
   const { w, h, mag, gx, gy } = E;
   const bMin = Math.max(8, Math.round((opts.minNormDiam ?? 0.05) * h * 0.5));
   const bMax = Math.round((opts.maxNormDiam ?? 0.30) * h * 0.5);
   const yBand = opts.yBand || [0, h - 1];
-  const kValues = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+  const xLo = Math.max(2, Math.round(opts.xBand ? opts.xBand[0] : 2));
+  const xHi = Math.min(w - 3, Math.round(opts.xBand ? opts.xBand[1] : w - 3));
+  const kValues = [0.24, 0.34, 0.44, 0.54, 0.65, 0.76, 0.88, 1.0];
 
   // Column-wise horizontal moving edges (|gy| dominant)
   const colEdges = Array.from({ length: w }, () => []);
   for (let y = 2; y < h - 2; y++) {
-    for (let x = 2; x < w - 2; x++) {
+    for (let x = xLo; x <= xHi; x++) {
       const k = y * w + x;
       if (mag[k] <= 0) continue;
-      if (Math.abs(gy[k]) < Math.abs(gx[k]) * 1.6) continue;
+      if (Math.abs(gy[k]) < Math.abs(gx[k]) * 1.55) continue;
       colEdges[x].push(y);
     }
   }
 
   const seeds = [];
-  for (let x = 2; x < w - 2; x += 1) {
+  for (let x = xLo; x <= xHi; x += 1) {
     const ys = colEdges[x];
     if (ys.length < 2) continue;
-    // collapse runs of adjacent pixels into single edge positions
     const edges = [];
     for (const y of ys) {
       if (edges.length && y - edges[edges.length - 1].y1 <= 1) edges[edges.length - 1].y1 = y;
@@ -3122,23 +3492,34 @@ export function findPlateEllipse(E, opts = {}) {
   }
   if (seeds.length === 0) return null;
 
-  // Subsample seeds if there are a lot of them (keeps phones fast)
-  const stride = Math.max(1, Math.ceil(seeds.length / 9000));
-  let scored = [];
+  const stride = Math.max(1, Math.ceil(seeds.length / 8000));
+  const rawScored = [];
   for (let s = 0; s < seeds.length; s += stride) {
     const sd = seeds[s];
+    let bestForSeed = null;
     for (const kk of kValues) {
-      const a = sd.b * kk;
+      const a = Math.max(4, sd.b * kk);
       const sc = scoreEllipse(E, sd.cx, sd.cy, a, sd.b);
-      if (!sc || sc.topCov < 0.3 || sc.botCov < 0.3) continue;
-      scored.push({ cx: sd.cx, cy: sd.cy, a, b: sd.b, ...sc });
+      if (!sc || sc.topCov < 0.30 || sc.botCov < 0.30) continue;
+      if (!bestForSeed || sc.coverage > bestForSeed.coverage) {
+        bestForSeed = { cx: sd.cx, cy: sd.cy, a, b: sd.b, ...sc };
+      }
     }
+    if (bestForSeed) rawScored.push(bestForSeed);
   }
-  if (scored.length === 0) return null;
-  scored.sort((p, q) => q.coverage - p.coverage);
-  scored = scored.slice(0, 12);
+  if (rawScored.length === 0) return null;
+  rawScored.sort((p, q) => q.coverage - p.coverage);
 
-  // Local refinement of the best candidates
+  // Spatial + radius NMS so distinct concentric radii (e.g. 305 mm inner change plate vs 450 mm outer
+  // bumper rim) AND both left/right sleeves all survive into local refinement!
+  const scored = [];
+  for (const c of rawScored) {
+    if (scored.length >= 22) break;
+    const dup = scored.some((s) => Math.hypot(s.cx - c.cx, s.cy - c.cy) < 8 && Math.abs(s.b - c.b) < Math.max(3.5, 0.08 * s.b));
+    if (!dup) scored.push(c);
+  }
+
+  // Local refinement of the diverse top candidates
   const refined = [];
   for (const c of scored) {
     let cur = c;
@@ -3147,13 +3528,13 @@ export function findPlateEllipse(E, opts = {}) {
       for (const dcx of [-1, 0, 1]) {
         for (const dcy of [-1, 0, 1]) {
           for (const db of [-1, 0, 1]) {
-            for (const dk of [-0.05, 0, 0.05]) {
+            for (const dk of [-0.04, 0, 0.04]) {
               const b = cur.b + db;
-              const k = Math.max(0.45, Math.min(1.08, cur.a / cur.b + dk));
+              const k = Math.max(0.20, Math.min(1.08, cur.a / cur.b + dk));
               if (b < bMin || b > bMax) continue;
-              const sc = scoreEllipse(E, cur.cx + dcx, cur.cy + dcy, k * b, b);
+              const sc = scoreEllipse(E, cur.cx + dcx, cur.cy + dcy, Math.max(4, k * b), b);
               if (sc && sc.coverage > cur.coverage + 1e-6 && sc.topCov >= 0.3 && sc.botCov >= 0.3) {
-                cur = { cx: cur.cx + dcx, cy: cur.cy + dcy, a: k * b, b, ...sc };
+                cur = { cx: cur.cx + dcx, cy: cur.cy + dcy, a: Math.max(4, k * b), b, ...sc };
                 improved = true;
               }
             }
@@ -3162,19 +3543,20 @@ export function findPlateEllipse(E, opts = {}) {
       }
       if (!improved) break;
     }
-    // Normalize size bonus to a fixed 0.15*h reference (not bMax) so allowing large close-up plates
-    // never weakens outer-rim vs inner-hub preference at normal camera distances.
     const sizeBonus = Math.min(1.25, cur.b / Math.max(1, 0.15 * h));
-    const rank = cur.coverage * (1 + 0.14 * sizeBonus);
+    const rank = cur.coverage * (1 + 0.15 * sizeBonus);
     refined.push({ ...cur, rank });
   }
-  // Concentric inner-hub suppression: if a smaller ring sits inside a valid larger rim at the same
-  // centre, the smaller ring is the plate's hub/groove and the larger one is the true outer rim.
+
+  // Concentric inner-hub & smaller outer-change-plate suppression: if a smaller ring (hub, color band,
+  // or 10 kg / 15 kg small diameter change plate) sits inside a valid larger 450 mm outer plate rim at
+  // the same sleeve hub, always prefer the true outer 450 mm rim!
   const outerFiltered = refined.filter((inner) => !refined.some((outer) =>
     outer !== inner
-    && outer.b >= inner.b * 1.22
-    && Math.hypot(outer.cx - inner.cx, outer.cy - inner.cy) <= outer.b * 0.35
-    && outer.coverage >= inner.coverage - 0.10
+    && outer.b >= inner.b * 1.18
+    && outer.b <= inner.b * 2.40
+    && Math.hypot(outer.cx - inner.cx, outer.cy - inner.cy) <= outer.b * 0.38
+    && outer.coverage >= Math.max(0.46, inner.coverage - 0.18)
   ));
   const pool = outerFiltered.length ? outerFiltered : refined;
   pool.sort((a, b) => b.rank - a.rank);
@@ -3198,15 +3580,75 @@ function findShapedEllipse(E, a, b, xRange, yRange) {
 }
 
 /**
- * Automatically measures a standard 450 mm plate — no user input:
- *  1. Moving-edge map at lockout vs bottom (static gym background cancels out).
- *  2. Full ellipse search at lockout (plate is clearest at the top of the rep).
- *  3. Same-shape centre search at the bottom frame -> true plate travel in pixels.
- *  4. Metric scale transfers to the bar track through bar rigidity.
- * Vertical semi-axis = true radius even when the camera sees the plate obliquely.
- * Returns `{ failed: true }` whenever the measurement isn't trustworthy (app then hides m/s).
+ * Validates and measures vertical travel of a single reference sleeve ellipse `eRef` across probe frames.
+ * Enforces strict co-located displacement consistency (`ratio ∈ [0.76, 1.26]`) when `eRef` lies on the
+ * same sleeve as a localized rigid bar track, preventing floor-rack false matches (the `ratio = 0.5` bug).
  */
-export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoints, rotation = 0 }) {
+async function measureSingleSleeveEllipse(eRef, pass, tRef, con, bottomTime, trackPoints, getFrameAtFrac, Fref, w, h, hasReliableBarTrack) {
+  const ptRef = interpolatePoint(trackPoints, tRef);
+  const trackRefY = ptRef.smoothY;
+  const trackRefX = ptRef.x ?? 0.5;
+  const isCoLocatedWithTrack = Boolean(hasReliableBarTrack && Math.abs(eRef.cx / Math.max(1, w - 1) - trackRefX) <= 0.17);
+
+  const measurements = [];
+  let debugOpp = null;
+  const probeFracs = pass.refFrac === 1.0 ? [0, 0.2, 0.4, 0.6] : [1.0, 0.8, 0.6, 0.4];
+
+  for (const frac of probeFracs) {
+    const tf = bottomTime + frac * con;
+    const dTrackSigned = trackRefY - interpolatePoint(trackPoints, tf).smoothY; // >0 when tf is below tRef
+    const dTrackAbs = Math.abs(dTrackSigned);
+    if (!(dTrackAbs > 0.008)) continue;
+    const F = await getFrameAtFrac(frac);
+    const dPy = dTrackSigned * h;
+    // Tighter search window when co-located with a verified rigid track so background floor racks
+    // sitting halfway down the shin can NEVER hijack `findShapedEllipse`!
+    const minScale = isCoLocatedWithTrack ? 0.74 : 0.52;
+    const maxScale = isCoLocatedWithTrack ? 1.28 : 1.95;
+    const yLo = dPy >= 0 ? eRef.cy + minScale * dPy - 3 : eRef.cy + maxScale * dPy - 3;
+    const yHi = dPy >= 0 ? eRef.cy + maxScale * dPy + 3 : eRef.cy + minScale * dPy + 3;
+    const ef = findShapedEllipse(
+      buildMovingEdgeMap(F, Fref),
+      eRef.a,
+      eRef.b,
+      [eRef.cx - 0.11 * w, eRef.cx + 0.11 * w],
+      [yLo, yHi]
+    );
+    if (frac === probeFracs[0]) debugOpp = ef;
+    if (!ef || ef.coverage < 0.50) continue;
+    const dPlateSigned = (ef.cy - eRef.cy) / h;
+    if (dPlateSigned * dTrackSigned <= 0 || Math.abs(dPlateSigned) < 0.01) continue;
+    const ratio = Math.abs(dPlateSigned) / dTrackAbs;
+    if (isCoLocatedWithTrack && (ratio < 0.76 || ratio > 1.26)) continue;
+    measurements.push({
+      frac,
+      tf,
+      ef,
+      ratio,
+      dPlateNorm: Math.abs(dPlateSigned),
+      coverage: ef.coverage,
+    });
+  }
+
+  if (measurements.length === 0) return { ok: false, reason: 'plate-hidden', debugOpp };
+  measurements.sort((p, q) => q.dPlateNorm - p.dPlateNorm);
+  const ratios = measurements.map((m) => m.ratio).sort((a, b) => a - b);
+  const medRatio = ratios[Math.floor(ratios.length / 2)];
+  const consistent = measurements.filter((m) => Math.abs(m.ratio - medRatio) / medRatio <= 0.22);
+  if (measurements.length >= 2 && consistent.length < 2) {
+    return { ok: false, reason: 'inconsistent', debugOpp: measurements[0].ef, measurements };
+  }
+  return { ok: true, chosen: consistent[0] || measurements[0], measurements };
+}
+
+/**
+ * Automatically calibrates 3D barbell center metric scale from outer 450 mm plates:
+ *  - Searches BOTH Left and Right barbell sleeves when visible and computes the exact 3D Projective
+ *    Harmonic Center Scale (`d_center = 2*d_L*d_R / (d_L + d_R)`), cancelling oblique camera yaw
+ *    foreshortening (`Z_near` vs `Z_far`) and asymmetric bar tilt to all orders!
+ *  - Falls back cleanly to co-located single-sleeve calibration when only one sleeve is in frame.
+ */
+export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoints, rotation = 0, hasReliableBarTrack = false }) {
   if (!trackPoints?.length || !(topTime > bottomTime)) return { failed: true, reason: 'no-track' };
   const [vw, vh] = orientedSize(video.videoWidth || 1080, video.videoHeight || 1920, rotation);
   const longSide = 480;
@@ -3229,9 +3671,6 @@ export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoin
     return fr;
   };
 
-  // Pass 1: standard plate diameter range [5%..30% of frame height] (preserves full seed density).
-  // Pass 2: close-up range [28%..54% of frame height] (phone on floor near deadlift, e.g. IMG_0405)
-  //         and bottom-frame reference fallback if top rim clipped the top of the frame.
   const passes = [
     { refFrac: 1.0, opts: { minNormDiam: 0.05, maxNormDiam: 0.30 } },
     { refFrac: 1.0, opts: { minNormDiam: 0.28, maxNormDiam: 0.54 } },
@@ -3244,70 +3683,85 @@ export async function autoCalibratePlate(video, { bottomTime, topTime, trackPoin
   for (const pass of passes) {
     const Fref = pass.refFrac === 1.0 ? Ft : Fb;
     const Fopp = pass.refFrac === 1.0 ? Fb : Ft;
-    const eRef = findPlateEllipse(buildMovingEdgeMap(Fref, Fopp), pass.opts);
+    const edgeRef = buildMovingEdgeMap(Fref, Fopp);
+    const tRef = bottomTime + pass.refFrac * con;
+
+    // 1. Try Dual-Sleeve 3D Projective Harmonic Calibration (Left sleeve + Right sleeve)!
+    const eLeft = findPlateEllipse(edgeRef, { ...pass.opts, xBand: [2, Math.round(w * 0.47)] });
+    const eRight = findPlateEllipse(edgeRef, { ...pass.opts, xBand: [Math.round(w * 0.53), w - 3] });
+    if (
+      eLeft && eRight
+      && eLeft.coverage >= 0.53 && eRight.coverage >= 0.53
+      && (eRight.cx - eLeft.cx) >= 0.22 * w
+      && Math.abs(eLeft.cy - eRight.cy) <= 0.18 * h
+      && Math.max(eLeft.b, eRight.b) / Math.max(1, Math.min(eLeft.b, eRight.b)) <= 2.30
+    ) {
+      const mL = await measureSingleSleeveEllipse(eLeft, pass, tRef, con, bottomTime, trackPoints, getFrameAtFrac, Fref, w, h, false);
+      const mR = await measureSingleSleeveEllipse(eRight, pass, tRef, con, bottomTime, trackPoints, getFrameAtFrac, Fref, w, h, false);
+      if (mL.ok && mR.ok) {
+        const resL = evaluatePlateScale(eLeft, tRef, mL.chosen, w, h, trackPoints, bottomTime, topTime);
+        const resR = evaluatePlateScale(eRight, tRef, mR.chosen, w, h, trackPoints, bottomTime, topTime);
+        if (resL && resR) {
+          // Exact 3D Projective Center Harmonic Combination:
+          // Z_s ∝ 1 / d_s => d_center = 2*d_L*d_R / (d_L + d_R)
+          // and true center travel in plate units = (d_R * Δy_L + d_L * Δy_R) / (2 * d_L * d_R) = 0.5*(romPlates_L + romPlates_R)!
+          const dL = resL.normHeight;
+          const dR = resR.normHeight;
+          const dCenter = (2 * dL * dR) / (dL + dR);
+          const romPlatesCenter = 0.5 * (resL.romPlates + resR.romPlates);
+          const dTrackTotal = interpolatePoint(trackPoints, topTime).smoothY - interpolatePoint(trackPoints, bottomTime).smoothY;
+          if (dTrackTotal > 0.012 && romPlatesCenter >= 0.18 && romPlatesCenter <= 3.20) {
+            const plateUnitsPerNormY = romPlatesCenter / dTrackTotal;
+            const plateDiameterMeters = romPlatesCenter > 2.15 ? 0.35 : 0.45;
+            return {
+              source: 'dualSleeve3D',
+              dualSleeve: true,
+              frameTime: tRef,
+              centerX: 0.5 * (resL.centerX + resR.centerX),
+              centerY: 0.5 * (resL.centerY + resR.centerY),
+              normWidth: 0.5 * (resL.normWidth + resR.normWidth),
+              normHeight: dCenter,
+              plateUnitsPerNormY,
+              romPlates: romPlatesCenter,
+              plateDiameterMeters,
+              metersPerNormY: plateUnitsPerNormY * plateDiameterMeters,
+              romMeters: romPlatesCenter * plateDiameterMeters,
+              confidence: 0.5 * (resL.confidence + resR.confidence),
+              ellipses: { left: resL.ellipses, right: resR.ellipses, top: resL.ellipses.top, measured: resL.ellipses.measured },
+              debug: { w, h, resL, resR },
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Single-sleeve calibration (preferring the sleeve closest to `trackPoints` when localized!)
+    let eRef = findPlateEllipse(edgeRef, pass.opts);
+    if (hasReliableBarTrack && eLeft && eRight && eLeft.coverage >= 0.54 && eRight.coverage >= 0.54) {
+      const trackX = interpolatePoint(trackPoints, tRef).x ?? 0.5;
+      const distL = Math.abs(eLeft.cx / w - trackX);
+      const distR = Math.abs(eRight.cx / w - trackX);
+      eRef = distL <= distR ? eLeft : eRight;
+    }
     if (!eRef || eRef.coverage < 0.55) {
       lastDebug = { et: eRef, w, h };
       continue;
     }
 
-    const tRef = bottomTime + pass.refFrac * con;
-    const trackRefY = interpolatePoint(trackPoints, tRef).smoothY;
-    const measurements = [];
-    let debugOpp = null;
-    const probeFracs = pass.refFrac === 1.0 ? [0, 0.2, 0.4, 0.6] : [1.0, 0.8, 0.6, 0.4];
-
-    for (const frac of probeFracs) {
-      const tf = bottomTime + frac * con;
-      const dTrackSigned = trackRefY - interpolatePoint(trackPoints, tf).smoothY; // >0 when tf is below tRef
-      const dTrackAbs = Math.abs(dTrackSigned);
-      if (!(dTrackAbs > 0.008)) continue;
-      const F = await getFrameAtFrac(frac);
-      const dPy = dTrackSigned * h;
-      const yLo = dPy >= 0 ? eRef.cy + 0.5 * dPy - 3 : eRef.cy + 2.0 * dPy - 3;
-      const yHi = dPy >= 0 ? eRef.cy + 2.0 * dPy + 3 : eRef.cy + 0.5 * dPy + 3;
-      const ef = findShapedEllipse(
-        buildMovingEdgeMap(F, Fref),
-        eRef.a,
-        eRef.b,
-        [eRef.cx - 0.10 * w, eRef.cx + 0.10 * w],
-        [yLo, yHi]
-      );
-      if (frac === probeFracs[0]) debugOpp = ef;
-      if (!ef || ef.coverage < 0.5) continue;
-      const dPlateSigned = (ef.cy - eRef.cy) / h;
-      if (dPlateSigned * dTrackSigned <= 0 || Math.abs(dPlateSigned) < 0.01) continue;
-      measurements.push({
-        frac,
-        tf,
-        ef,
-        ratio: Math.abs(dPlateSigned) / dTrackAbs,
-        dPlateNorm: Math.abs(dPlateSigned),
-        coverage: ef.coverage,
-      });
-    }
-
-    if (measurements.length === 0) {
-      lastReason = 'plate-hidden';
-      lastDebug = { eb: debugOpp, et: eRef, w, h };
+    const single = await measureSingleSleeveEllipse(eRef, pass, tRef, con, bottomTime, trackPoints, getFrameAtFrac, Fref, w, h, hasReliableBarTrack);
+    if (!single.ok) {
+      lastReason = single.reason;
+      lastDebug = { eb: single.debugOpp, et: eRef, w, h, measurements: single.measurements };
       continue;
     }
-    measurements.sort((p, q) => q.dPlateNorm - p.dPlateNorm);
-    const ratios = measurements.map((m) => m.ratio).sort((a, b) => a - b);
-    const medRatio = ratios[Math.floor(ratios.length / 2)];
-    const consistent = measurements.filter((m) => Math.abs(m.ratio - medRatio) / medRatio <= 0.22);
-    if (measurements.length >= 2 && consistent.length < 2) {
-      lastReason = 'inconsistent';
-      lastDebug = { eb: measurements[0].ef, et: eRef, w, h, measurements };
-      continue;
-    }
-    const chosen = consistent[0] || measurements[0];
-    const result = evaluatePlateScale(eRef, tRef, chosen, w, h, trackPoints, bottomTime, topTime);
+
+    const result = evaluatePlateScale(eRef, tRef, single.chosen, w, h, trackPoints, bottomTime, topTime);
     if (!result) {
       lastReason = 'sanity';
-      lastDebug = { eb: chosen.ef, et: eRef, w, h, measurements };
+      lastDebug = { eb: single.chosen.ef, et: eRef, w, h, measurements: single.measurements };
       continue;
     }
-    return { ...result, debug: { eb: chosen.ef, et: eRef, w, h, measurements } };
+    return { ...result, dualSleeve: false, debug: { eb: single.chosen.ef, et: eRef, w, h, measurements: single.measurements } };
   }
 
   return { failed: true, reason: lastReason, debug: lastDebug };
@@ -3319,8 +3773,6 @@ function evaluatePlateScale(eRef, tRef, m, w, h, trackPoints, bottomTime, topTim
   const dTrackTotal = interpolatePoint(trackPoints, topTime).smoothY - interpolatePoint(trackPoints, bottomTime).smoothY;
   if (!(dTrackTotal > 0.012)) return null;
 
-  // Exact dimensionless scale in outer-plate diameters (independent of whether plates are 450 mm,
-  // 35 lb, or 25 lb — guarantees mathematically exact relative bar speed across A & B!).
   const plateUnitsPerNormY = m.ratio / plateNormDiam;
   const romPlates = dTrackTotal * plateUnitsPerNormY;
   if (!(romPlates >= 0.18 && romPlates <= 3.20)) return null;

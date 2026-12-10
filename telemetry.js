@@ -16,7 +16,7 @@
  *     directly into `node scripts/evals.mjs promote`.
  */
 
-export const APP_VERSION = 'v16';
+export const APP_VERSION = 'v17';
 export const TELEMETRY_SCHEMA_VERSION = 1;
 export const DEFAULT_TELEMETRY_REPO = 'charp2/rep-compare-telemetry';
 export const DEFAULT_TELEMETRY_ENDPOINT = '';
@@ -159,6 +159,7 @@ function cleanMetrics(m) {
     meanVelocityPlates: r5(m.meanVelocityPlates),
     plateUnitsPerNormY: r5(m.plateUnitsPerNormY),
     metersPerNormY: r5(m.metersPerNormY),
+    calibrationMethod: m.calibrationMethod || null,
     meanConcentricVelocity: r5(m.meanConcentricVelocity),
     romNormalizedVelocity: r5(m.romNormalizedVelocity),
     peakConcentricVelocity: r5(m.peakConcentricVelocity),
@@ -221,6 +222,8 @@ function buildClipTrace(clip) {
       frameCount: flow.length,
       orientation: clip.orientation ? JSON.parse(JSON.stringify(clip.orientation)) : null,
       rigidDiagnostics: clip.rigidDiagnostics ? JSON.parse(JSON.stringify(clip.rigidDiagnostics)) : null,
+      poseScale: clip.pose?.poseScale ? JSON.parse(JSON.stringify(clip.pose.poseScale)) : null,
+      stanceWidthRatio: r3(clip.pose?.stanceWidthRatio),
       selectedRepIndex: clip.selectedRepIndex ?? 0,
       markers: clip.markers ? {
         repStart: r4(clip.markers.repStart),
