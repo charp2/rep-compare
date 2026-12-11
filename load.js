@@ -14,7 +14,7 @@
  *        - Panel 4: Unsharp-mask & local-contrast Seam-Enhanced zoom revealing flush inter-plate grooves
  */
 
-import { orientedSize, drawVideoOriented, seekVideoOnce, interpolatePoint } from './engine.js?v=17';
+import { orientedSize, drawVideoOriented, seekVideoOnce, interpolatePoint } from './engine.js?v=18';
 
 export const LB_PER_KG = 2.20462262;
 const KEY_STORAGE = 'rc_gemini_key';
@@ -312,8 +312,8 @@ export async function captureNativePlateStills(video, rotation, analysis) {
   const dur = Math.max(0.2, video.duration || 1);
   const tTop = Math.max(0.03, Math.min(dur - 0.03, m.lockout));
   const tRest = analysis.motionPattern === 'concentricFirst'
-    ? Math.max(0.02, Math.min(tTop - 0.10, m.concentricOnset - 0.10))
-    : Math.max(0.02, Math.min(dur - 0.03, m.repStart - 0.06));
+    ? Math.max(0.02, Math.min(tTop - 0.10, m.concentricOnset - 0.08))
+    : Math.max(0.02, Math.min(dur - 0.03, m.concentricOnset));
 
   const grabUpright = async (t) => {
     await seekVideoOnce(video, t);

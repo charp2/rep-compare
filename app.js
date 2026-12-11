@@ -13,10 +13,10 @@ import {
   drawVideoOriented,
   applyCloudVisionToAnalysis,
   buildVisionPlateCalibration,
-} from './engine.js?v=17';
+} from './engine.js?v=18';
 import {
   analyzePoseOnUprightFrames,
-} from './pose.js?v=17';
+} from './pose.js?v=18';
 import {
   decodeFrameWindow,
   releaseFrameWindow,
@@ -24,7 +24,7 @@ import {
   drawBarPath,
   MasterClock,
   aspectFitRect,
-} from './player.js?v=17';
+} from './player.js?v=18';
 import {
   getApiKey,
   setApiKey,
@@ -35,7 +35,10 @@ import {
   grabJpegBase64,
   toKg,
   fromKg,
-} from './load.js?v=17';
+} from './load.js?v=18';
+import {
+  estimateClipLoadOnDevice,
+} from './localLoad.js?v=18';
 import {
   FLAG_REASONS,
   computeFileSha256,
@@ -50,7 +53,7 @@ import {
   syncAllPendingRuns,
   buildEvalBundleBlob,
   onTelemetryChange,
-} from './telemetry.js?v=17';
+} from './telemetry.js?v=18';
 
 // MARK: - State
 
@@ -334,6 +337,14 @@ async function ingestNow(slot, opts, token) {
       const nativeStills = await captureNativePlateStills(video, analysis.rotation, analysis);
       if (token !== state.jobs[slot]) { URL.revokeObjectURL(objectUrl); return; }
 
+      // Start domain-trained 2-stage On-Device ONNX load inference (`yolo11n-pose + plate-metrology-onnx`)
+      // concurrently with frame-cache decode so Load & e1RM are ready immediately on Compare entry!
+      const inFlightLocalLoadPromise = (!presetLoad && !prefersCloudLoad() && nativeStills?.top?.canvas)
+        ? estimateClipLoadOnDevice(nativeStills, { pose: analysis.pose, markers: analysis.markers })
+            .then((res) => ({ status: 'ok', res }))
+            .catch((err) => ({ status: 'err', err }))
+        : null;
+
       const visionPayload = buildVisionPayload(analysis.visionRaw, analysis.rotation, { nativeStills, analysis });
       analysis.visionRaw = null; // release temporary tile canvases immediately
 
@@ -395,6 +406,8 @@ async function ingestNow(slot, opts, token) {
         visionApplied: Boolean(analysis.visionApplied),
         visionReading: preResolvedVision?.status === 'ok' ? preResolvedVision.v : null,
         visionPayload,
+        nativeStills: nativeStills || null,
+        inFlightLocalLoadPromise,
         preResolvedVision,
         inFlightVisionPromise,
         points: analysis.points,
@@ -473,6 +486,19 @@ async function ingestNow(slot, opts, token) {
       return;
     }
 
+    let preResolvedLocalLoad = null;
+    if (clip.inFlightLocalLoadPromise) {
+      preResolvedLocalLoad = await Promise.race([
+        clip.inFlightLocalLoadPromise,
+        new Promise((res) => setTimeout(() => res(null), 1500)),
+      ]);
+      if (token !== state.jobs[slot]) {
+        releaseFrameWindow(clip.cache);
+        if (!fromClip) URL.revokeObjectURL(clip.objectUrl);
+        return;
+      }
+    }
+
     timings.total = Math.round(performance.now() - tStart);
     clip.timings = timings;
     const old = background ? getClip(slot) : null;
@@ -483,13 +509,53 @@ async function ingestNow(slot, opts, token) {
       clip.orientChecked = true;
     } else if (fromClip) {
       shareLoad(clip, fromClip);
+    } else if (!prefersCloudLoad() && (preResolvedLocalLoad || clip.inFlightLocalLoadPromise)) {
+      const lp = clip.inFlightLocalLoadPromise;
+      clip.inFlightLocalLoadPromise = null;
+      let cloudFallback = null;
+      if (clip.preResolvedVision) {
+        const pr = clip.preResolvedVision;
+        clip.preResolvedVision = null;
+        clip.orientChecked = true;
+        if (pr.status === 'ok') cloudFallback = formatVisionLoad(pr.v);
+      }
+      const localLd = preResolvedLocalLoad?.status === 'ok' ? formatLocalLoad(preResolvedLocalLoad.res) : null;
+      if (localLd) {
+        clip.load = localLd;
+        console.info(`[RepCompare] On-Device Load ${clip.slot.toUpperCase()}`, JSON.stringify(clip.load));
+        onLoadChanged();
+      } else if (preResolvedLocalLoad) {
+        if (cloudFallback) {
+          clip.load = cloudFallback;
+          onLoadChanged();
+        } else if (clip.inFlightVisionPromise) {
+          const vp = clip.inFlightVisionPromise;
+          clip.inFlightVisionPromise = null;
+          attachVisionPromise(clip, vp);
+        } else {
+          clip.load = getApiKey() ? { status: 'none' } : { status: 'nokey' };
+          onLoadChanged();
+        }
+      } else if (lp) {
+        attachLocalLoadPromise(
+          clip,
+          lp.then((r) => (r.status === 'ok' ? r.res : null)),
+          { fallbackLoad: cloudFallback }
+        );
+      }
+      // Still let any late in-flight Cloud Vision call finish upgrading rep boundaries & orientation
+      if (clip.inFlightVisionPromise) {
+        const vp = clip.inFlightVisionPromise;
+        clip.inFlightVisionPromise = null;
+        vp.then((v) => applyLateVisionToClip(clip, v, null)).catch((err) => console.warn('[RepCompare] Late Cloud Vision failed', err));
+      }
     } else if (clip.preResolvedVision) {
       const pr = clip.preResolvedVision;
       clip.preResolvedVision = null;
       clip.orientChecked = true;
-      if (pr.status === 'ok' && pr.v?.load) {
-        const l = pr.v.load;
-        clip.load = { status: 'done', source: 'ai', kg: l.kg, unit: l.unit, confidence: l.confidence, summary: l.summary, model: pr.v.model };
+      const vLoad = pr.status === 'ok' ? formatVisionLoad(pr.v) : null;
+      if (vLoad) {
+        clip.load = vLoad;
         console.info(`[RepCompare] Vision+Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, liftType: pr.v.liftType, reps: pr.v.reps?.length || 0, rotationToUpright: pr.v.rotationToUpright }));
       } else if (pr.status === 'ok') {
         clip.load = { status: 'none' };
@@ -553,6 +619,7 @@ function captureThumb(video, rotation = 0) {
 
 function disposeClip(clip) {
   releaseFrameWindow(clip.cache);
+  clip.nativeStills = null;
   clip.loadReq = (clip.loadReq || 0) + 1; // ignore any in-flight load reading
   const other = getClip(clip.slot === 'a' ? 'b' : 'a');
   if (clip.ownsUrl && clip.objectUrl && clip.objectUrl !== other?.objectUrl) URL.revokeObjectURL(clip.objectUrl);
@@ -560,19 +627,57 @@ function disposeClip(clip) {
 
 // MARK: - Load & estimated max
 
+function prefersCloudLoad() {
+  try { return localStorage.getItem('rc_load_engine') === 'cloud'; } catch { return false; }
+}
+
+function formatVisionLoad(v) {
+  if (!v) return null;
+  if (v.load && v.load.kg > 0) {
+    return {
+      status: 'done',
+      source: 'ai',
+      kg: v.load.kg,
+      unit: v.load.unit,
+      confidence: v.load.confidence,
+      summary: v.load.summary,
+      model: v.model,
+      plateStyle: v.load.plateStyle || null,
+      sleeveFillPct: v.load.sleeveFillPct ?? null,
+      sliceAudit: v.load.sliceAudit || null,
+    };
+  }
+  if (v.kg > 0) {
+    return { status: 'done', source: 'ai', kg: v.kg, unit: v.unit, confidence: v.confidence, summary: v.summary, model: v.model };
+  }
+  return null;
+}
+
+function formatLocalLoad(res) {
+  if (!res || !(res.kg > 0)) return null;
+  return {
+    status: 'done',
+    source: 'local',
+    kg: res.kg,
+    unit: res.unit,
+    confidence: res.confidence,
+    summary: res.summary,
+    model: res.model,
+    plateStyle: res.plateStyle || null,
+    sleeveFillPct: res.sleeveFillPct ?? null,
+    sliceAudit: res.sliceAudit || null,
+  };
+}
+
 /** Apply a late or post-upload Cloud Vision reading to an already-loaded clip. */
 async function applyLateVisionToClip(clip, v, req) {
-  if (!clip || clip.loadReq !== req) return;
+  if (!clip || (req != null && clip.loadReq !== req)) return;
   clip.visionReading = v;
-  const keepManual = clip.load?.source === 'manual';
-  if (!keepManual) {
-    if (v.load) {
-      clip.load = { status: 'done', source: 'ai', kg: v.load.kg, unit: v.load.unit, confidence: v.load.confidence, summary: v.load.summary, model: v.model };
-    } else if (v.kg > 0) {
-      clip.load = { status: 'done', source: 'ai', kg: v.kg, unit: v.unit, confidence: v.confidence, summary: v.summary, model: v.model };
-    } else {
-      clip.load = { status: 'none' };
-    }
+  const keepExisting = clip.load?.source === 'manual'
+    || (!prefersCloudLoad() && clip.load?.source === 'local' && clip.load?.status === 'done');
+  if (!keepExisting) {
+    const vLoad = formatVisionLoad(v);
+    clip.load = vLoad || { status: 'none' };
   }
   console.info(`[RepCompare] Load ${clip.slot.toUpperCase()}`, JSON.stringify({ ...clip.load, liftType: v.liftType, rotationToUpright: v.rotationToUpright }));
 
@@ -656,6 +761,31 @@ async function applyLateVisionToClip(clip, v, req) {
       refreshCompare();
     }
   }
+  onLoadChanged();
+}
+
+function attachLocalLoadPromise(clip, promise, { fallbackLoad = null } = {}) {
+  const req = (clip.loadReq = (clip.loadReq || 0) + 1);
+  clip.load = { status: 'pending', source: 'local' };
+  clip.loadPromise = promise
+    .then((res) => {
+      if (clip.loadReq !== req || clip.load?.source === 'manual') return;
+      const localLd = formatLocalLoad(res);
+      if (localLd) {
+        clip.load = localLd;
+        console.info(`[RepCompare] On-Device Load ${clip.slot.toUpperCase()}`, JSON.stringify(clip.load));
+      } else if (fallbackLoad) {
+        clip.load = fallbackLoad;
+      } else {
+        clip.load = getApiKey() ? { status: 'none' } : { status: 'nokey' };
+      }
+    })
+    .catch((err) => {
+      if (clip.loadReq !== req) return;
+      console.warn('[RepCompare] On-device ONNX load failed', err);
+      clip.load = fallbackLoad || (getApiKey() ? { status: 'none' } : { status: 'nokey' });
+    })
+    .finally(onLoadChanged);
 }
 
 function attachVisionPromise(clip, promise) {
@@ -671,12 +801,33 @@ function attachVisionPromise(clip, promise) {
     .finally(onLoadChanged);
 }
 
-/** Kick off (or redo) Cloud Vision rep + plate analysis for a clip. Never blocks the UI. */
+/** Kick off (or redo) barbell load analysis for a clip (On-Device ONNX primary; Cloud Vision rep-boundary verification when key is set). */
 function startLoadRead(clip, { force = false } = {}) {
   if (!clip) return;
   if (!force && clip.load?.source === 'manual' && clip.visionApplied) return;
   const key = getApiKey();
-  if (!key) { if (clip.load?.source !== 'manual') clip.load = { status: 'nokey' }; return; }
+
+  if (!prefersCloudLoad() && clip.nativeStills?.top?.canvas) {
+    if (force || clip.load?.source !== 'manual') {
+      const fallbackLoad = formatVisionLoad(clip.visionReading);
+      attachLocalLoadPromise(
+        clip,
+        estimateClipLoadOnDevice(clip.nativeStills, { pose: clip.pose, markers: clip.markers }),
+        { fallbackLoad }
+      );
+    }
+    if (key && !clip.visionApplied && clip.visionPayload) {
+      analyzeClipWithGemini(clip.visionPayload, clip.duration, key)
+        .then((v) => applyLateVisionToClip(clip, v, null))
+        .catch((err) => console.warn('[RepCompare] Post-upload Cloud Vision failed', err));
+    }
+    return;
+  }
+
+  if (!key) {
+    if (clip.load?.source !== 'manual') clip.load = { status: 'nokey' };
+    return;
+  }
   if (clip.visionPayload) {
     attachVisionPromise(clip, analyzeClipWithGemini(clip.visionPayload, clip.duration, key));
     return;
@@ -1272,7 +1423,10 @@ function renderLoadCard(unit) {
     }
     input.placeholder = clip?.load?.status === 'pending' ? 'reading…' : 'weight';
     const l = clip?.load;
-    if (l?.status === 'done') lines[slot] = `${l.summary || 'read from the plates'} · ${confidenceWord(l.confidence)}`;
+    if (l?.status === 'done') {
+      const via = l.source === 'local' ? ' · on-device AI' : '';
+      lines[slot] = `${l.summary || 'read from the plates'}${via} · ${confidenceWord(l.confidence)}`;
+    }
     else if (l?.status === 'manual') lines[slot] = 'entered by you';
     else if (l?.status === 'pending') lines[slot] = 'reading the plates…';
     else if (l?.status === 'error') lines[slot] = l.message;
@@ -1281,9 +1435,13 @@ function renderLoadCard(unit) {
   if (sameVideo() && lines.a && lines.a === lines.b) statusLines.push(`A & B: ${lines.a}`);
   else ['a', 'b'].forEach((s) => { if (lines[s]) statusLines.push(`${s.toUpperCase()}: ${lines[s]}`); });
   const key = getApiKey();
-  if (!key) statusLines.unshift('Type the weight, or add a free Gemini key below and the plates are read automatically.');
+  const hasAnyLocal = state.clipA?.load?.source === 'local' || state.clipB?.load?.source === 'local';
+  if (!key && !hasAnyLocal) statusLines.unshift('Type the weight, or add a free Gemini key below for Cloud Vision verification.');
   $('loadStatus').textContent = statusLines.join('\n');
-  const canReread = Boolean(key && (state.clipA?.visionPayload || state.clipB?.visionPayload || state.clipA?.loadFrames || state.clipB?.loadFrames));
+  const canReread = Boolean(
+    state.clipA?.nativeStills || state.clipB?.nativeStills
+    || (key && (state.clipA?.visionPayload || state.clipB?.visionPayload || state.clipA?.loadFrames || state.clipB?.loadFrames))
+  );
   $('rereadBtn').classList.toggle('hidden', !canReread);
   $('keyRow').classList.toggle('hidden', Boolean(key));
   $('keySavedRow').classList.toggle('hidden', !key);
@@ -1334,7 +1492,11 @@ function initLoadCard() {
   };
   const clearKey = () => {
     setApiKey('');
-    [state.clipA, state.clipB].forEach((c) => { if (c && !hasLoad(c)) { c.loadReq = (c.loadReq || 0) + 1; c.load = { status: 'nokey' }; } });
+    if (state.clipA && !hasLoad(state.clipA)) startLoadRead(state.clipA, { force: true });
+    if (state.clipB && !hasLoad(state.clipB)) {
+      if (sameVideo()) shareLoad(state.clipB, state.clipA);
+      else startLoadRead(state.clipB, { force: true });
+    }
     onLoadChanged();
   };
   $('keySaveBtn').addEventListener('click', () => {

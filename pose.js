@@ -18,7 +18,7 @@
  *      meter scale AND an invariant per-lifter skeletal ruler across Video A and Video B.
  */
 
-import { enrichTrackPoints } from './engine.js?v=17';
+import { enrichTrackPoints } from './engine.js?v=18';
 
 const MP_VISION_BUNDLE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs';
 const MP_WASM_ROOT = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';

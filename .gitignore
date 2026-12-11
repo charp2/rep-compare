@@ -2,3 +2,12 @@
 .eval-cache/
 node_modules/
 .DS_Store
+
+# Local ML training datasets, checkpoints, and Python caches (production models/*.onnx ARE tracked)
+ml/data/
+ml/runs/
+ml/checkpoints/
+ml/preview/
+*.pt
+__pycache__/
+

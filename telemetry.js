@@ -16,7 +16,7 @@
  *     directly into `node scripts/evals.mjs promote`.
  */
 
-export const APP_VERSION = 'v17';
+export const APP_VERSION = 'v18';
 export const TELEMETRY_SCHEMA_VERSION = 1;
 export const DEFAULT_TELEMETRY_REPO = 'charp2/rep-compare-telemetry';
 export const DEFAULT_TELEMETRY_ENDPOINT = '';
@@ -181,6 +181,9 @@ function cleanLoad(load) {
     confidence: r3(load.confidence),
     summary: load.summary || null,
     model: load.model || null,
+    plateStyle: load.plateStyle || null,
+    sleeveFillPct: r3(load.sleeveFillPct),
+    sliceAudit: load.sliceAudit || null,
     propagated: Boolean(load.propagated),
     message: load.message || null,
   };

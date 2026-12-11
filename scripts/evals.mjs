@@ -43,6 +43,10 @@ import {
   computePoseBiomechanicsFromLandmarks,
 } from '../pose.js';
 import {
+  rectifySleeveGeometry,
+  decodeConsensusLoad,
+} from '../localLoad.js';
+import {
   DEFAULT_TELEMETRY_REPO,
   unpackPoints,
 } from '../telemetry.js';
@@ -1114,6 +1118,50 @@ function runCoreInvariants() {
         && Math.abs(lockA - 2.30) <= 0.12
         && romCmA >= 44 && romCmA <= 54,
       `outerRedRimB=${eDet?.b?.toFixed(1)}px (exp 36, NOT 24.4 green!) lockA=${lockA.toFixed(2)}s (exp ~2.30s, NOT 2.90s) romA=${romCmA}cm (exp ~49cm, NOT 21cm)`
+    );
+  }
+
+  // 7. On-device ONNX sleeve rectification & 415 mm physical beam decoder (flush 3×25+1×20 = 210 kg disambiguation)
+  {
+    // Right-pointing sleeve vs horizontally mirrored Left-pointing sleeve must produce identical canonical geom!
+    const kpRight = [[200, 300], [248, 294], [301, 287.5], [189, 212]];
+    const kpLeft = kpRight.map(([x, y]) => [640 - x, y]);
+    const gR = rectifySleeveGeometry(kpRight);
+    const gL = rectifySleeveGeometry(kpLeft);
+    const mirrorInv = gR.geom.every((v, i) => Math.abs(v - gL.geom[i]) < 1e-4);
+
+    // Ambiguous flush-stack slot probabilities where slot #3 splits 44% KG_25_RED vs 56% KG_20_BLACK
+    // (naive argmax without 415 mm sleeve-fill physics would pick 2×25+1×20 = 160 kg!),
+    // while observed sleeveFill = 0.480 (199 mm / 415 mm = 3×25 + 1×20) and plateCount = 3.95 -> MUST decode 210 kg!
+    const mkRow = (entries) => {
+      const r = new Float64Array(17).fill(1e-4);
+      for (const [idx, p] of entries) r[idx] = p;
+      const s = r.reduce((a, b) => a + b, 0);
+      return r.map((v) => v / s);
+    };
+    const slotProbs = [
+      mkRow([[1, 0.94]]),                 // #1: KG_25_RED
+      mkRow([[1, 0.91]]),                 // #2: KG_25_RED
+      mkRow([[1, 0.44], [3, 0.54]]),      // #3: ambiguous 44% KG_25_RED vs 54% KG_20_BLACK!
+      mkRow([[3, 0.52], [0, 0.46]]),      // #4: 52% KG_20_BLACK vs 46% EMPTY
+      mkRow([[0, 0.97]]),
+      mkRow([[0, 0.99]]),
+      mkRow([[0, 0.99]]),
+      mkRow([[0, 0.99]]),
+    ];
+    const decoded210 = decodeConsensusLoad([{
+      obsWeight: 1.0,
+      slotProbs,
+      unitProbs: new Float64Array([0.96, 0.04]),
+      styleProbs: new Float64Array([0.85, 0.10, 0.03, 0.01, 0.01, 0.0]),
+      sleeveFill: 0.480,
+      plateCount: 3.95,
+    }]);
+
+    assert(
+      'local_onnx_sleeve_rectification_and_415mm_beam_decoder',
+      mirrorInv && decoded210?.unit === 'kg' && Math.abs((decoded210?.total || 0) - 210) < 0.1,
+      `mirrorInv=${mirrorInv} fSleeveKp=${gR.geom[4].toFixed(3)} decoded=${decoded210?.total}kg (${decoded210?.summary})`
     );
   }
 
